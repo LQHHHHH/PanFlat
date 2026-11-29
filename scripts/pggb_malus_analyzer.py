@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PGGB Pan-genome Graph Analyzer (Malus Paper Style, Production-Hardened)
+PGGB Pan-genome Graph Analyzer (Malus / Pyrus Paper Style, Production-Hardened)
 
 只需输入预处理后的 GFA v1 文件 (-g *.clean.gfa，支持单染色体或多染色体批量流式输入) 与参考路径名/前缀 (-r)，一键输出：
   1. {out}.graph_summary.tsv       -> 环节1: 全图节点/总长、原始非参考占比 + >=50bp 结构级非参考序列统计
-  2. {out}.sv_catalog.tsv          -> 环节2: 全图 >=50bp SV 四分类总表 (Insertion, Deletion, Divergent, Multi-allelic) 及携带者名单
-  3. {out}.hap_specific_sv.tsv     -> 环节3a: 每个单倍型(或种质)特有 SV 精确坐标、分型与可选基因注释表
+  2. {out}.sv_catalog.tsv          -> 环节2: 全图 >=50bp SV 四分类总表 (Insertion, Deletion, Divergent, Multi-allelic) 及携带者与基因注释
+  3. {out}.hap_specific_sv.tsv     -> 环节3a: 每个单倍型(或种质)特有 SV 的参考坐标 + 品种自身坐标 + 双维度基因注释表
   4. {out}.hap_specific_sv.fa      -> 环节3b: 每个单倍型(或种质)特有 SV 完整真实碱基序列 (支持上下游侧翼导出，直接用于引物设计)
-  5. {out}.hap_private_segments.fa -> 环节3c: 图节点级纯私有连续片段 (1:1 复刻苹果文章 s2410094 / SCAB-R)
+  5. {out}.hap_private_segments.fa -> 环节3c: 图节点级纯私有连续片段 (附带品种自身坐标与内部私有新基因注释，复刻 s2410094 / SCAB-R)
 
-针对 PGGB 单碱基全比对图的 4 项核心算法加固：
-  1. 加权最长递增子序列 (Weighted LIS, O(M log M)) 提取共线主干锚点链，免疫转座子/微同源异位跳跃吞噬染色体；
-  2. 真实单倍型路径切片 + 子气泡净非共享碱基判定，杜绝人造参考嵌合补齐，防止大缺失区间内的普通 SNP 被误判为 Divergent SV；
-  3. 同源 SV 等位分支图节点聚类 (--cluster-id)，防止多个品种共享的大插入因内部含少量中性 SNP 被拆成假 Multi-allelic 和假特有 SV；
-  4. 区分 GFA W 行多 Contig 边界，支持单倍型独占 (hap) / 种质独占 (sample, 兼容二倍体纯合特异 SV) 双口径及可选 GFF3 基因共定位注释。
+双维度基因注释 (--gene-bed 传入全单倍型合并 PanSN BED 文件):
+  - Ref_Overlap_Genes   : 变异在参考基因组断点处命中或邻近 (±2kb) 的参考基因；
+  - Hap_Intrinsic_Genes : 变异在该品种单倍型自身序列内部直接编码/携带的品种私有基因及覆盖度百分比 (如 ParXLYc01AG01830.1(100%))。
 """
 
 from __future__ import annotations
@@ -47,9 +45,9 @@ def open_maybe_gz(path: str):
 def parse_pansn(path_name: str) -> Tuple[str, str]:
     """
     从 PanSN 路径名提取 (sample_id, hap_id):
-      - 'Mfloribunda#2#Chr01' -> ('Mfloribunda', 'Mfloribunda#2')
-      - 'Fuji#Chr01'          -> ('Fuji', 'Fuji')
-      - 'CultivarA'           -> ('CultivarA', 'CultivarA')
+      - 'Pyrar_xinyeli#1#Chr01A' -> ('Pyrar_xinyeli', 'Pyrar_xinyeli#1')
+      - 'Fuji#Chr01'             -> ('Fuji', 'Fuji')
+      - 'CultivarA'              -> ('CultivarA', 'CultivarA')
     """
     parts = path_name.split("#")
     if len(parts) >= 3:
@@ -131,12 +129,24 @@ def parse_gfa(gfa_file: str):
     tracks: List[Dict] = []
     for pname, raw_steps in p_lines:
         sample_id, hap_id = parse_pansn(pname)
-        tracks.append({"pname": pname, "hap_id": hap_id, "sample_id": sample_id, "steps": encode_steps(pname, raw_steps)})
+        tracks.append({
+            "pname": pname,
+            "hap_id": hap_id,
+            "sample_id": sample_id,
+            "w_start": 0,
+            "steps": encode_steps(pname, raw_steps),
+        })
 
     w_lines.sort(key=lambda x: (x[0], x[1]))
-    for pname, _, raw_steps in w_lines:
+    for pname, w_start, raw_steps in w_lines:
         sample_id, hap_id = parse_pansn(pname)
-        tracks.append({"pname": pname, "hap_id": hap_id, "sample_id": sample_id, "steps": encode_steps(pname, raw_steps)})
+        tracks.append({
+            "pname": pname,
+            "hap_id": hap_id,
+            "sample_id": sample_id,
+            "w_start": w_start,
+            "steps": encode_steps(pname, raw_steps),
+        })
 
     return idx_to_nid, node_seqs, node_lens, tracks
 
@@ -173,7 +183,6 @@ def weighted_lis_anchors(
     r_to_rank = {r: i + 1 for i, r in enumerate(uniq_r)}
     rank_freq = Counter(r_to_rank[h[1]] for h in hits)
 
-    # 无损合并连续单次共线锚点块，保持 100% 全局最优并大幅加速树状数组 DP
     blocks: List[Tuple[int, int, int, int, int]] = []
     b_start = 0
     r_first = r_to_rank[hits[0][1]]
@@ -237,8 +246,75 @@ def classify_biallelic_sv(ref_unshared_bp: int, alt_unshared_bp: int, min_sv: in
     return "Small_Variant"
 
 
-def parse_gff3_all(gff_file: str) -> Dict[str, List[Tuple[int, int, str, List[Tuple[int, int]]]]]:
-    """解析参考 GFF3 注释，按 seqid 索引基因与 CDS (0-based 半开区间)。"""
+# 基因索引统一结构: seqid -> (sorted_genes, gene_starts)
+# 每个 gene 条目为: (start0, end0, gene_label, sub_intervals, total_feature_bp)
+GeneEntry = Tuple[int, int, str, List[Tuple[int, int]], int]
+GeneIndex = Dict[str, Tuple[List[GeneEntry], List[int]]]
+
+
+def _merge_intervals(ivs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    if len(ivs) <= 1:
+        return ivs
+    ivs.sort()
+    merged = [ivs[0]]
+    for s, e in ivs[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def parse_gene_bed(bed_file: str) -> GeneIndex:
+    """
+    解析合并的全单倍型 PanSN BED 文件 (兼容 Tab 或空格分隔，兼容 BED4/BED6+，兼容单行 gene/mRNA 或多行 exon/CDS)。
+    示例格式:
+      Pyrar_xinyeli#1#Chr01A  8679305  8679587  ParXLYc01AG01830.1  0  +
+    """
+    raw_by_chr: Dict[str, Dict[str, List[Tuple[int, int]]]] = defaultdict(lambda: defaultdict(list))
+    n_records = 0
+
+    with open_maybe_gz(bed_file) as f:
+        for line_no, line in enumerate(f, 1):
+            s_line = line.strip()
+            if not s_line or s_line[0] == "#" or s_line.startswith(("track ", "browser ")):
+                continue
+            parts = s_line.split()
+            if len(parts) < 4:
+                continue
+            seqid = parts[0]
+            try:
+                s0 = max(0, int(parts[1]))
+                e0 = int(parts[2])
+            except ValueError:
+                sys.exit(f"[错误] BED 文件 {bed_file}:{line_no} 坐标非整数: '{s_line}'")
+            if e0 <= s0:
+                continue
+            gid = parts[3]
+            raw_by_chr[seqid][gid].append((s0, e0))
+            n_records += 1
+
+    index: GeneIndex = {}
+    total_genes = 0
+    for seqid, gmap in raw_by_chr.items():
+        entries: List[GeneEntry] = []
+        for gid, ivs in gmap.items():
+            m_ivs = _merge_intervals(ivs)
+            gs, ge = m_ivs[0][0], m_ivs[-1][1]
+            tot_bp = sum(e - s for s, e in m_ivs)
+            entries.append((gs, ge, gid, m_ivs, tot_bp))
+        entries.sort(key=lambda x: (x[0], x[1], x[2]))
+        index[seqid] = (entries, [x[0] for x in entries])
+        total_genes += len(entries)
+
+    print(f"      已加载 BED 基因索引: 共 {len(index):,} 条染色体/路径, {total_genes:,} 个唯一基因 ({n_records:,} 行)")
+    return index
+
+
+def parse_gff3_all(gff_file: str) -> GeneIndex:
+    """解析参考 GFF3 注释，转为统一 GeneIndex 结构。"""
     genes_by_chr: Dict[str, Dict[str, List]] = defaultdict(dict)
     mrna_to_gene: Dict[str, Tuple[str, str]] = {}
 
@@ -259,6 +335,8 @@ def parse_gff3_all(gff_file: str) -> Dict[str, List[Tuple[int, int, str, List[Tu
                 continue
             seqid, ftype = parts[0], parts[2]
             s0, e0 = max(0, int(parts[3]) - 1), int(parts[4])
+            if e0 <= s0:
+                continue
             attrs = parts[8]
             if ftype in ("gene", "pseudogene"):
                 gid = get_attr(attrs, "ID") or f"gene_{seqid}_{s0}_{e0}"
@@ -273,45 +351,108 @@ def parse_gff3_all(gff_file: str) -> Dict[str, List[Tuple[int, int, str, List[Tu
                 pid = get_attr(attrs, "Parent")
                 if pid:
                     p0 = pid.split(",")[0]
-                    if p0 in mrna_to_gene:
-                        c_seqid, gid = mrna_to_gene[p0]
-                    else:
-                        c_seqid, gid = seqid, p0
+                    c_seqid, gid = mrna_to_gene.get(p0, (seqid, p0))
                     if gid in genes_by_chr[c_seqid]:
                         genes_by_chr[c_seqid][gid][3].append((s0, e0))
 
-    out: Dict[str, List[Tuple[int, int, str, List[Tuple[int, int]]]]] = {}
+    index: GeneIndex = {}
     for seqid, gdict in genes_by_chr.items():
-        lst = [(v[0], v[1], v[2], v[3]) for v in gdict.values()]
-        lst.sort(key=lambda x: (x[0], x[1]))
-        out[seqid] = lst
-    return out
+        entries: List[GeneEntry] = []
+        for gs, ge, label, cds_ivs in gdict.values():
+            m_cds = _merge_intervals(cds_ivs) if cds_ivs else []
+            entries.append((gs, ge, label, m_cds, ge - gs))
+        entries.sort(key=lambda x: (x[0], x[1], x[2]))
+        index[seqid] = (entries, [x[0] for x in entries])
+    return index
 
 
-def annotate_locus_genes(
+def lookup_seqid_genes(gene_db: GeneIndex, path_name: str) -> Tuple[List[GeneEntry], List[int]]:
+    if not gene_db:
+        return [], []
+    if path_name in gene_db:
+        return gene_db[path_name]
+    short_chr = path_name.split("#")[-1]
+    if short_chr in gene_db:
+        return gene_db[short_chr]
+    return [], []
+
+
+def annotate_ref_genes(
     ref_start: int,
     ref_end: int,
-    gene_list: List[Tuple[int, int, str, List[Tuple[int, int]]]],
+    gene_list: List[GeneEntry],
     gene_starts: List[int],
+    is_gff_cds_mode: bool = False,
     flank_bp: int = 2000,
 ) -> str:
+    """注释变异在参考基因组断点处命中或上下游邻近 (±2kb) 的参考基因。"""
     if not gene_list:
         return "."
     hits = []
     idx = bisect.bisect_right(gene_starts, ref_end + flank_bp)
     for i in range(idx):
-        gs, ge, glabel, cds_list = gene_list[i]
+        gs, ge, glabel, sub_ivs, _ = gene_list[i]
         if ge + flank_bp < ref_start:
             continue
         if max(gs, ref_start) <= min(ge, ref_end) and (ge > ref_start or gs == ref_start):
-            in_cds = any(
-                max(cs, ref_start) < min(ce, ref_end) or (ref_start == ref_end and cs <= ref_start <= ce)
-                for cs, ce in cds_list
-            )
-            hits.append(f"{glabel}:{'CDS' if in_cds else 'GeneBody'}")
+            if is_gff_cds_mode and sub_ivs:
+                in_cds = any(
+                    max(cs, ref_start) < min(ce, ref_end) or (ref_start == ref_end and cs <= ref_start <= ce)
+                    for cs, ce in sub_ivs
+                )
+                hits.append(f"{glabel}:{'CDS' if in_cds else 'GeneBody'}")
+            else:
+                if ref_end > ref_start and gs >= ref_start and ge <= ref_end:
+                    hits.append(f"{glabel}:GeneDeleted100%")
+                else:
+                    hits.append(f"{glabel}:GeneOverlap")
         elif gs - flank_bp <= ref_end and ge + flank_bp >= ref_start:
             hits.append(f"{glabel}:Flank2kb")
     return ";".join(hits) if hits else "."
+
+
+def annotate_hap_intrinsic_genes(
+    hap_start: int,
+    hap_end: int,
+    gene_list: List[GeneEntry],
+    gene_starts: List[int],
+) -> str:
+    """
+    注释品种单倍型自身 SV 区间 [hap_start, hap_end) 内部直接携带/编码的品种自身基因：
+      - 若 hap_end > hap_start (Insertion / Divergent)：计算基因落在 SV 序列内的精确碱基覆盖率，如 ParXLYc01AG01830.1(100%)
+      - 若 hap_end == hap_start (纯 Deletion 断点)：若断点恰好切在某基因内部则标为 GeneID(DelBreakpoint)，否则为 '.'
+    """
+    if not gene_list:
+        return "."
+    hits = []
+    idx = bisect.bisect_right(gene_starts, hap_end)
+    if hap_end > hap_start:
+        for i in range(idx):
+            gs, ge, glabel, sub_ivs, tot_bp = gene_list[i]
+            if ge <= hap_start:
+                continue
+            ovl_bp = sum(max(0, min(ce, hap_end) - max(cs, hap_start)) for cs, ce in sub_ivs) if sub_ivs else max(0, min(ge, hap_end) - max(gs, hap_start))
+            if ovl_bp > 0 and tot_bp > 0:
+                pct = min(100, max(1, int(round(ovl_bp * 100.0 / tot_bp))))
+                hits.append(f"{glabel}({pct}%)")
+    else:
+        for i in range(idx):
+            gs, ge, glabel, _, _ = gene_list[i]
+            if gs < hap_start < ge:
+                hits.append(f"{glabel}(DelBreakpoint)")
+    return ";".join(hits) if hits else "."
+
+
+def to_orig_hap_coords(tr: Dict, p_start: int, p_end: int) -> Tuple[int, int]:
+    """将轨迹步长切片 [p_start, p_end) 换算回该单倍型原始 FASTA/BED 上的精确 0-based 半开物理坐标。"""
+    cum_bp = tr["cum_bp"]
+    s_bp = cum_bp[p_start]
+    e_bp = cum_bp[p_end]
+    w_start = tr["w_start"]
+    if tr["is_rc"]:
+        tot = tr["total_bp"]
+        return w_start + (tot - e_bp), w_start + (tot - s_bp)
+    return w_start + s_bp, w_start + e_bp
 
 
 def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_id: float) -> List[Dict]:
@@ -342,6 +483,7 @@ def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_
                     cl["hap_carriers"].update(cand["hap_carriers"])
                     cl["sample_carriers"].update(cand["sample_carriers"])
                     cl["path_carriers"].update(cand["path_carriers"])
+                    cl["carrier_coords"].update(cand["carrier_coords"])
                     placed = True
                     break
             elif btype == "Insertion":
@@ -357,6 +499,7 @@ def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_
                     cl["hap_carriers"].update(cand["hap_carriers"])
                     cl["sample_carriers"].update(cand["sample_carriers"])
                     cl["path_carriers"].update(cand["path_carriers"])
+                    cl["carrier_coords"].update(cand["carrier_coords"])
                     placed = True
                     break
             else:  # Divergent
@@ -376,6 +519,7 @@ def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_
                     cl["hap_carriers"].update(cand["hap_carriers"])
                     cl["sample_carriers"].update(cand["sample_carriers"])
                     cl["path_carriers"].update(cand["path_carriers"])
+                    cl["carrier_coords"].update(cand["carrier_coords"])
                     placed = True
                     break
 
@@ -385,6 +529,7 @@ def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_
                 "hap_carriers": set(cand["hap_carriers"]),
                 "sample_carriers": set(cand["sample_carriers"]),
                 "path_carriers": set(cand["path_carriers"]),
+                "carrier_coords": dict(cand["carrier_coords"]),
             })
     return clusters
 
@@ -392,7 +537,8 @@ def cluster_locus_alleles(candidates: List[Dict], node_lens: List[int], cluster_
 def process_single_gfa(
     gfa_path: str,
     args,
-    gff_db: Dict[str, List[Tuple[int, int, str, List[Tuple[int, int]]]]],
+    gene_bed_db: GeneIndex,
+    ref_gff_db: GeneIndex,
     reg_start: Optional[int],
     reg_end: Optional[int],
     sv_idx_offset: int,
@@ -420,8 +566,13 @@ def process_single_gfa(
     ref_steps = ref_track["steps"]
     print(f"      -> 正在分析 {gfa_path} | 参考主干: {ref_name} ({len(ref_steps):,} 步长, {total_nodes:,} 节点)")
 
-    gene_list = gff_db.get(ref_name) or gff_db.get(ref_name.split("#")[-1]) or []
-    gene_starts = [g[0] for g in gene_list]
+    # 参考基因优先使用 --gff (含 CDS 精细分型)，若未传 --gff 则自动从 --gene-bed 中取参考路径基因
+    if ref_gff_db:
+        ref_genes, ref_gene_starts = lookup_seqid_genes(ref_gff_db, ref_name)
+        is_gff_cds = True
+    else:
+        ref_genes, ref_gene_starts = lookup_seqid_genes(gene_bed_db, ref_name)
+        is_gff_cds = False
 
     # 环节 1 统计
     ref_nid_set: Set[int] = {abs(s) for s in ref_steps}
@@ -480,7 +631,7 @@ def process_single_gfa(
 
     ref_full_seq = decode_steps_seq(ref_steps, node_seqs) if args.flank > 0 else None
 
-    # 扫描非参考轨迹
+    # 扫描非参考轨迹：计算自身累积物理坐标 cum_bp，提取共线锚点链与纯私有连续块
     raw_departures: List[Tuple[int, int, int, int, int]] = []
     priv_cnt = 0
 
@@ -490,10 +641,22 @@ def process_single_gfa(
         steps = tr["steps"]
         fwd_w, chain = weighted_lis_anchors(steps, ref_anchor_pos, node_lens)
         rev_w, _ = weighted_lis_anchors(steps, ref_rev_anchor_pos, node_lens)
+        is_rc = False
         if rev_w > 5 * fwd_w and rev_w >= 1000:
             steps = array("i", (-x for x in reversed(steps)))
             tr["steps"] = steps
+            is_rc = True
             _, chain = weighted_lis_anchors(steps, ref_anchor_pos, node_lens)
+
+        # 建立该轨迹的精确前缀和物理坐标数组 (支持 >= 4Gb 单路径无溢出)
+        cum_bp = array("Q", [0])
+        acc = 0
+        for s in steps:
+            acc += node_lens[s if s > 0 else -s]
+            cum_bp.append(acc)
+        tr["cum_bp"] = cum_bp
+        tr["total_bp"] = acc
+        tr["is_rc"] = is_rc
 
         for i in range(len(chain) - 1):
             p_a, r_a = chain[i]
@@ -503,7 +666,8 @@ def process_single_gfa(
             if (p_b > p_a + 1 or r_b > r_a + 1) and steps[p_a + 1 : p_b] != ref_steps[r_a + 1 : r_b]:
                 raw_departures.append((r_a, r_b, t_idx, p_a, p_b))
 
-        # 定位并流式写出纯私有连续节点块
+        # 定位并流式写出纯私有连续节点块 (附带该单倍型自身坐标与内部私有基因注释)
+        t_genes, t_gstarts = lookup_seqid_genes(gene_bed_db, tr["pname"])
         n_st = len(steps)
         up_ref_pos = [0] * n_st
         dn_ref_pos = [curr_pos] * n_st
@@ -522,12 +686,14 @@ def process_single_gfa(
                 up_ref_pos[p] = dn_ref_pos[p] = ref_step_coords[last_r][1]
 
         blk = array("i")
+        blk_p_start = 0
         blk_up, blk_dn = 0, 0
         for p_i, s in enumerate(steps):
             nid = s if s > 0 else -s
             carriers_set = node_hap_carriers[nid] if args.spec_mode == "hap" else node_sample_carriers[nid]
             if nid not in ref_nid_set and len(carriers_set) == 1:
                 if not blk:
+                    blk_p_start = p_i
                     blk_up = up_ref_pos[p_i]
                 blk_dn = dn_ref_pos[p_i]
                 blk.append(s)
@@ -536,10 +702,12 @@ def process_single_gfa(
                 if len(seq) >= args.min_sv and (reg_start is None or (blk_dn >= reg_start and blk_up <= reg_end)):
                     priv_cnt += 1
                     p_id = priv_idx_offset + priv_cnt
+                    hs, he = to_orig_hap_coords(tr, blk_p_start, p_i)
+                    h_genes = annotate_hap_intrinsic_genes(hs, he, t_genes, t_gstarts) if t_genes else "."
                     out_pfa.write(
-                        f">PRIV_SEG_{p_id:06d} hap={tr['hap_id']} path={tr['pname']} "
+                        f">PRIV_SEG_{p_id:06d} hap={tr['hap_id']} hap_coords={tr['pname']}:{hs}-{he} "
                         f"ref_interval={ref_name}:{blk_up}-{blk_dn} len={len(seq)} "
-                        f"nodes={format_steps_str(blk, idx_to_nid)}\n{seq}\n"
+                        f"hap_genes={h_genes} nodes={format_steps_str(blk, idx_to_nid)}\n{seq}\n"
                     )
                 blk = array("i")
         if blk:
@@ -547,10 +715,12 @@ def process_single_gfa(
             if len(seq) >= args.min_sv and (reg_start is None or (blk_dn >= reg_start and blk_up <= reg_end)):
                 priv_cnt += 1
                 p_id = priv_idx_offset + priv_cnt
+                hs, he = to_orig_hap_coords(tr, blk_p_start, n_st)
+                h_genes = annotate_hap_intrinsic_genes(hs, he, t_genes, t_gstarts) if t_genes else "."
                 out_pfa.write(
-                    f">PRIV_SEG_{p_id:06d} hap={tr['hap_id']} path={tr['pname']} "
+                    f">PRIV_SEG_{p_id:06d} hap={tr['hap_id']} hap_coords={tr['pname']}:{hs}-{he} "
                     f"ref_interval={ref_name}:{blk_up}-{blk_dn} len={len(seq)} "
-                    f"nodes={format_steps_str(blk, idx_to_nid)}\n{seq}\n"
+                    f"hap_genes={h_genes} nodes={format_steps_str(blk, idx_to_nid)}\n{seq}\n"
                 )
 
     # 合并开区间重叠子偏离为 Superbubble 位点
@@ -629,6 +799,7 @@ def process_single_gfa(
 
             for sv_u, sv_v, sv_p_u, sv_p_v, btype in sv_groups:
                 tight_alt_tuple = tuple(t_steps[sv_p_u + 1 : sv_p_v])
+                hap_s, hap_e = to_orig_hap_coords(tr, sv_p_u + 1, sv_p_v)
                 key = (sv_u, sv_v, tight_alt_tuple, btype)
                 cand = raw_candidates_map.get(key)
                 if cand is None:
@@ -652,11 +823,16 @@ def process_single_gfa(
                         "hap_carriers": {tr["hap_id"]},
                         "sample_carriers": {tr["sample_id"]},
                         "path_carriers": {tr["pname"]},
+                        "rep_pname": tr["pname"],
+                        "rep_hap_start": hap_s,
+                        "rep_hap_end": hap_e,
+                        "carrier_coords": {tr["hap_id"]: (tr["pname"], hap_s, hap_e)},
                     }
                 else:
                     cand["hap_carriers"].add(tr["hap_id"])
                     cand["sample_carriers"].add(tr["sample_id"])
                     cand["path_carriers"].add(tr["pname"])
+                    cand["carrier_coords"].setdefault(tr["hap_id"], (tr["pname"], hap_s, hap_e))
 
         if not raw_candidates_map:
             continue
@@ -670,29 +846,44 @@ def process_single_gfa(
         locus_category = "Multi-allelic" if len(allele_clusters) >= 2 else allele_clusters[0]["btype"]
         sv_counts[locus_category] += 1
 
-        gene_anno = annotate_locus_genes(ref_start, ref_end, gene_list, gene_starts) if gene_list else "."
+        ref_gene_anno = annotate_ref_genes(ref_start, ref_end, ref_genes, ref_gene_starts, is_gff_cds) if ref_genes else "."
+
+        # 汇总每个等位基因簇代表路径内部携带的自身基因 (方便在总表里一眼检索所有含非参考新基因的 SV)
+        cluster_hap_genes_list: List[str] = []
+        for i, cl in enumerate(allele_clusters, 1):
+            rp, rhs, rhe = cl["rep_pname"], cl["rep_hap_start"], cl["rep_hap_end"]
+            cg, cgs = lookup_seqid_genes(gene_bed_db, rp)
+            hg_str = annotate_hap_intrinsic_genes(rhs, rhe, cg, cgs) if cg else "."
+            cl["_rep_hap_genes"] = hg_str
+            if hg_str != ".":
+                cluster_hap_genes_list.append(f"A{i}:{hg_str}")
+        cat_hap_genes_str = "|".join(cluster_hap_genes_list) if cluster_hap_genes_list else "."
+
         out_cat.write(
             f"{sv_id}\t{ref_name}\t{ref_start}\t{ref_end}\t{locus_category}\t{ref_span_len}\t"
             f"{len(allele_clusters)}\t{','.join(cl['btype'] for cl in allele_clusters)}\t"
             f"{','.join(str(cl['alt_len']) for cl in allele_clusters)}\t"
             f"{','.join(str(len(cl['hap_carriers'])) for cl in allele_clusters)}\t"
             f"{','.join(str(len(cl['sample_carriers'])) for cl in allele_clusters)}\t"
-            f"{gene_anno}\t"
+            f"{ref_gene_anno}\t{cat_hap_genes_str}\t"
             f"{';'.join(f'A{i}(' + ','.join(sorted(cl['hap_carriers'])) + ')' for i, cl in enumerate(allele_clusters, 1))}\n"
         )
 
         for alt_idx, cl in enumerate(allele_clusters, 1):
             if out_co is not None and args.target_hap:
-                matched = any(h == args.target_hap or h.startswith(args.target_hap) for h in cl["hap_carriers"]) or any(
-                    p == args.target_hap or p.startswith(args.target_hap) for p in cl["path_carriers"]
-                )
-                if matched:
+                matched_haps = [h for h in sorted(cl["hap_carriers"]) if h == args.target_hap or h.startswith(args.target_hap)]
+                matched_paths = [p for p in sorted(cl["path_carriers"]) if p == args.target_hap or p.startswith(args.target_hap)]
+                if matched_haps or matched_paths:
                     coseg_cnt += 1
-                    g_anno = annotate_locus_genes(cl["sv_ref_start"], cl["sv_ref_end"], gene_list, gene_starts) if gene_list else "."
+                    th = matched_haps[0] if matched_haps else parse_pansn(matched_paths[0])[1]
+                    tp, ths, the = cl["carrier_coords"].get(th, (cl["rep_pname"], cl["rep_hap_start"], cl["rep_hap_end"]))
+                    tg, tgs = lookup_seqid_genes(gene_bed_db, tp)
+                    th_genes = annotate_hap_intrinsic_genes(ths, the, tg, tgs) if tg else "."
+                    r_anno = annotate_ref_genes(cl["sv_ref_start"], cl["sv_ref_end"], ref_genes, ref_gene_starts, is_gff_cds) if ref_genes else "."
                     out_co.write(
                         f"{sv_id}_A{alt_idx}\t{ref_name}\t{cl['sv_ref_start']}\t{cl['sv_ref_end']}\t"
-                        f"{cl['btype']}\t{locus_category}\t{cl['sv_ref_len']}\t{cl['alt_len']}\t"
-                        f"{len(cl['hap_carriers'])}\t{len(cl['sample_carriers'])}\t{g_anno}\t"
+                        f"{tp}:{ths}-{the}\t{cl['btype']}\t{locus_category}\t{cl['sv_ref_len']}\t{cl['alt_len']}\t"
+                        f"{len(cl['hap_carriers'])}\t{len(cl['sample_carriers'])}\t{r_anno}\t{th_genes}\t"
                         f"{','.join(sorted(cl['hap_carriers']))}\n"
                     )
 
@@ -700,8 +891,15 @@ def process_single_gfa(
             if not is_specific:
                 continue
 
-            owner_label = next(iter(cl["hap_carriers"])) if len(cl["hap_carriers"]) == 1 else ",".join(sorted(cl["hap_carriers"]))
-            spec_tag = "HAP_SPECIFIC" if len(cl["hap_carriers"]) == 1 else "SAMPLE_HOMOZYGOUS_SPECIFIC"
+            sorted_haps = sorted(cl["hap_carriers"])
+            owner_label = sorted_haps[0] if len(sorted_haps) == 1 else ",".join(sorted_haps)
+            spec_tag = "HAP_SPECIFIC" if len(sorted_haps) == 1 else "SAMPLE_HOMOZYGOUS_SPECIFIC"
+
+            # 获取该特异单倍型自身的精确物理坐标与内部基因注释
+            cp_name, c_hs, c_he = cl["carrier_coords"].get(sorted_haps[0], (cl["rep_pname"], cl["rep_hap_start"], cl["rep_hap_end"]))
+            c_genes, c_gstarts = lookup_seqid_genes(gene_bed_db, cp_name)
+            hap_intrinsic_anno = annotate_hap_intrinsic_genes(c_hs, c_he, c_genes, c_gstarts) if c_genes else "."
+            tight_ref_anno = annotate_ref_genes(cl["sv_ref_start"], cl["sv_ref_end"], ref_genes, ref_gene_starts, is_gff_cds) if ref_genes else "."
 
             alt_seq_core = decode_steps_seq(cl["alt_steps"], node_seqs)
             if len(alt_seq_core) > 0:
@@ -725,13 +923,15 @@ def process_single_gfa(
                 "ref_name": ref_name,
                 "sv_ref_start": cl["sv_ref_start"],
                 "sv_ref_end": cl["sv_ref_end"],
+                "hap_coords": f"{cp_name}:{c_hs}-{c_he}",
                 "locus_start": ref_start,
                 "locus_end": ref_end,
                 "locus_cat": locus_category,
                 "allele_type": cl["btype"],
                 "ref_len": cl["sv_ref_len"],
                 "alt_len": cl["alt_len"],
-                "genes": annotate_locus_genes(cl["sv_ref_start"], cl["sv_ref_end"], gene_list, gene_starts) if gene_list else ".",
+                "ref_genes": tight_ref_anno,
+                "hap_genes": hap_intrinsic_anno,
                 "nodes": format_steps_str(cl["alt_steps"], idx_to_nid),
                 "seq_note": seq_note,
                 "seq": export_seq,
@@ -759,11 +959,13 @@ def process_single_gfa(
 
 def main():
     ap = argparse.ArgumentParser(
-        description="PGGB 泛基因组统计与单倍型特异 SV 序列一键提取器 (对齐 Malus 泛基因组论文框架)"
+        description="PGGB 泛基因组统计与单倍型特异 SV 序列及私有新基因一键提取器"
     )
     ap.add_argument("-g", "--gfa", nargs="+", required=True, help="输入的 PGGB GFA v1 文件 (支持单个文件或 chr*.clean.gfa 多染色体列表，支持 .gz)")
-    ap.add_argument("-r", "--ref", required=True, help="参考基因组路径名或前缀 (如 Fuji#1# 或 Pyrbr_ds#1#Chr15A)")
+    ap.add_argument("-r", "--ref", required=True, help="参考基因组路径名或前缀 (如 Pyrbr_ds#1# 或 Pyrbr_ds#1#Chr01A)")
     ap.add_argument("-o", "--out-prefix", required=True, help="输出文件前缀")
+    ap.add_argument("--gene-bed", default=None, help="推荐: 全单倍型合并 PanSN 基因 BED 文件 (如 Pyrar_xinyeli#1#Chr01A 8679305 8679587 ParXLY... 0 +)，同时注释参考断点基因与品种特有内部新基因！")
+    ap.add_argument("--gff", default=None, help="可选: 参考基因组 GFF3 注释文件 (若已提供含参考路径的 --gene-bed 可省略)")
     ap.add_argument("--min-sv", type=int, default=50, help="SV 最小净变异长度阈值 (默认: 50 bp)")
     ap.add_argument("--max-span", type=int, default=500000, help="气泡在参考上的最大锚点跨度 (默认: 500000 bp)")
     ap.add_argument("--cluster-id", type=float, default=0.85, help="同源 SV 分支图节点聚类相似度阈值, 防 SNP 碎片化 (默认: 0.85)")
@@ -774,9 +976,8 @@ def main():
         help="特异 SV 口径: hap=严格单条单倍型独占(默认); sample=单一种质独占(兼容二倍体纯合特异 SV)",
     )
     ap.add_argument("--flank", type=int, default=0, help="导出特异 SV FASTA 时额外附带的上下游小写侧翼碱基长度 (默认: 0)")
-    ap.add_argument("--gff", default=None, help="可选: 参考基因组 GFF3 注释文件，自动标注命中基因/CDS")
-    ap.add_argument("--region", default=None, help="可选: 仅聚焦特定物理区间 Start-End (单染色体输入时使用, 如 25000000-25500000)")
-    ap.add_argument("--target-hap", default=None, help="可选: 指定目标单倍型名/前缀 (如 Mfloribunda#2)，额外导出其所有 SV 的群体共分离表")
+    ap.add_argument("--region", default=None, help="可选: 仅聚焦特定参考物理区间 Start-End (单染色体输入时使用)")
+    ap.add_argument("--target-hap", default=None, help="可选: 指定目标单倍型名/前缀 (如 Pyrar_xinyeli#1)，额外导出其所有 SV 的群体共分离表")
     args = ap.parse_args()
 
     reg_start, reg_end = None, None
@@ -786,10 +987,15 @@ def main():
         s_str, e_str = args.region.replace(",", "").split("-")
         reg_start, reg_end = int(s_str), int(e_str)
 
-    gff_db = {}
+    gene_bed_db: GeneIndex = {}
+    if args.gene_bed:
+        print(f"[预加载] 正在读取全单倍型 PanSN 基因 BED 文件: {args.gene_bed} ...")
+        gene_bed_db = parse_gene_bed(args.gene_bed)
+
+    ref_gff_db: GeneIndex = {}
     if args.gff:
         print(f"[预加载] 正在读取参考 GFF3 注释: {args.gff} ...")
-        gff_db = parse_gff3_all(args.gff)
+        ref_gff_db = parse_gff3_all(args.gff)
 
     print(f"[开始] 共输入 {len(args.gfa)} 个染色体 GFA 文件，参考匹配条件: '{args.ref}'")
 
@@ -807,9 +1013,9 @@ def main():
     co_fh = open(f"{args.out_prefix}.target_cosegregation.tsv", "w", encoding="utf-8") if args.target_hap else None
     if co_fh is not None:
         co_fh.write(
-            "Allele_SV_ID\tRef_Path\tSV_Ref_Start\tSV_Ref_End\tAllele_SV_Type\t"
+            "Allele_SV_ID\tRef_Path\tSV_Ref_Start\tSV_Ref_End\tTarget_Hap_Coords\tAllele_SV_Type\t"
             "Locus_Category\tRef_Len\tAlt_Len\tHap_Carrier_Count\tSample_Carrier_Count\t"
-            "Overlap_Genes\tCarrier_Haplotypes\n"
+            "Ref_Overlap_Genes\tTarget_Hap_Intrinsic_Genes\tCarrier_Haplotypes\n"
         )
 
     with open(f"{args.out_prefix}.sv_catalog.tsv", "w", encoding="utf-8") as out_cat, \
@@ -818,14 +1024,15 @@ def main():
         out_cat.write(
             "SV_ID\tRef_Path\tRef_Start\tRef_End\tSV_Category\tRef_Span_Len\t"
             "Num_Alt_Alleles\tAlt_Allele_Types\tAlt_Allele_Lens\tHap_Carrier_Counts\t"
-            "Sample_Carrier_Counts\tOverlap_Genes\tCarrier_Haps_Per_Allele\n"
+            "Sample_Carrier_Counts\tRef_Overlap_Genes\tAlt_Intrinsic_Genes\tCarrier_Haps_Per_Allele\n"
         )
 
         for gfa_path in args.gfa:
             st = process_single_gfa(
                 gfa_path=gfa_path,
                 args=args,
-                gff_db=gff_db,
+                gene_bed_db=gene_bed_db,
+                ref_gff_db=ref_gff_db,
                 reg_start=reg_start,
                 reg_end=reg_end,
                 sv_idx_offset=sv_idx,
@@ -875,31 +1082,34 @@ def main():
         out_sum.write(f"Non_Reference_ContiguousBlock_ge{args.min_sv}bp_Unique_bp\t{tot_sv_blk_bp}\t{(tot_sv_blk_bp / tot_bp * 100 if tot_bp else 0):.2f}%\n")
 
     all_hap_specific.sort(key=lambda r: (r["haplotype"], r["ref_name"], r["sv_ref_start"]))
+    n_with_intrinsic_gene = sum(1 for r in all_hap_specific if r["hap_genes"] != ".")
+
     with open(f"{args.out_prefix}.hap_specific_sv.tsv", "w", encoding="utf-8") as out_htsv, \
          open(f"{args.out_prefix}.hap_specific_sv.fa", "w", encoding="utf-8") as out_hfa:
 
         out_htsv.write(
             "Allele_SV_ID\tHaplotype\tSpecificity\tRef_Path\tSV_Ref_Start\tSV_Ref_End\t"
-            "Locus_Start\tLocus_End\tAllele_SV_Type\tLocus_Category\tRef_Len\tAlt_Len\t"
-            "Overlap_Genes\tSeq_Exported_Type\tGraph_Nodes\n"
+            "Hap_Coords\tLocus_Start\tLocus_End\tAllele_SV_Type\tLocus_Category\tRef_Len\tAlt_Len\t"
+            "Ref_Overlap_Genes\tHap_Intrinsic_Genes\tSeq_Exported_Type\tGraph_Nodes\n"
         )
         for r in all_hap_specific:
             out_htsv.write(
                 f"{r['sv_id']}\t{r['haplotype']}\t{r['spec_tag']}\t{r['ref_name']}\t"
-                f"{r['sv_ref_start']}\t{r['sv_ref_end']}\t{r['locus_start']}\t{r['locus_end']}\t"
-                f"{r['allele_type']}\t{r['locus_cat']}\t{r['ref_len']}\t{r['alt_len']}\t"
-                f"{r['genes']}\t{r['seq_note']}\t{r['nodes']}\n"
+                f"{r['sv_ref_start']}\t{r['sv_ref_end']}\t{r['hap_coords']}\t"
+                f"{r['locus_start']}\t{r['locus_end']}\t{r['allele_type']}\t{r['locus_cat']}\t"
+                f"{r['ref_len']}\t{r['alt_len']}\t{r['ref_genes']}\t{r['hap_genes']}\t"
+                f"{r['seq_note']}\t{r['nodes']}\n"
             )
             header = (
                 f">{r['sv_id']} hap={r['haplotype']} spec={r['spec_tag']} type={r['allele_type']} "
                 f"locus={r['locus_cat']} ref={r['ref_name']}:{r['sv_ref_start']}-{r['sv_ref_end']} "
-                f"ref_len={r['ref_len']} alt_len={r['alt_len']} genes={r['genes']} "
-                f"seq_type={r['seq_note']}"
+                f"hap_coords={r['hap_coords']} ref_len={r['ref_len']} alt_len={r['alt_len']} "
+                f"ref_genes={r['ref_genes']} hap_genes={r['hap_genes']} seq_type={r['seq_note']}"
             )
             out_hfa.write(f"{header}\n{r['seq']}\n")
 
     total_sv = sum(sv_counts_all.values())
-    print("\n==================== 分析完成（Malus 论文同款统计） ====================")
+    print("\n==================== 分析完成（Malus / Pyrus 论文同款统计） ====================")
     print(f"1. 染色体图数: {len(ref_names_used)} | 全图总节点数: {tot_nodes:,} | 全图总长: {tot_bp / 1e6:.2f} Mb")
     print(f"   原始非参考节点: {tot_nonref_nodes:,} | 长度: {tot_nonref_bp / 1e6:.2f} Mb ({nonref_pct:.2f}%)")
     print(f"   连续>={args.min_sv}bp非参考净长: {tot_sv_blk_bp / 1e6:.2f} Mb ({(tot_sv_blk_bp / tot_bp * 100 if tot_bp else 0):.2f}%)")
@@ -907,10 +1117,12 @@ def main():
     for cat in ["Insertion", "Deletion", "Divergent", "Multi-allelic"]:
         print(f"   - {cat:<15}: {sv_counts_all[cat]:,}")
     print(f"3. 特异 SV 等位基因总数 ({args.spec_mode} 口径): {len(all_hap_specific):,} -> {args.out_prefix}.hap_specific_sv.fa")
+    if args.gene_bed:
+        print(f"   - 其中内部直接携带品种自身注释基因的特异 SV 数: {n_with_intrinsic_gene:,}")
     print(f"   纯私有连续节点块总数: {priv_idx:,} -> {args.out_prefix}.hap_private_segments.fa")
     if args.target_hap:
         print(f"4. 目标单倍型 ({args.target_hap}) 共分离位点数: {tot_coseg:,} -> {args.out_prefix}.target_cosegregation.tsv")
-    print("========================================================================")
+    print("================================================================================")
 
 
 if __name__ == "__main__":
