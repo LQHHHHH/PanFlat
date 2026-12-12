@@ -7549,7 +7549,54 @@ def _solve_window_fallback_core(
         else None
     )
 
+    rotated_equal_cap: dict[tuple[str, str], tuple[int, int, int, int, int]] = {}
     if complete_macro and deferred_step_tokens:
+        for can_u_rc, b_grps_rc in b_groups_by_can.items():
+            q_grps_rc = q_groups_by_can.get(can_u_rc, ())
+            if len(b_grps_rc) != 1 or len(q_grps_rc) != 1:
+                continue
+            bg0, qg0 = b_grps_rc[0], q_grps_rc[0]
+            per_rc = bg0.period
+            len_rc = bg0.span_end - bg0.span_start
+            if (
+                per_rc < 2
+                or len_rc != qg0.span_end - qg0.span_start
+                or len_rc % per_rc != 0
+                or len_rc // per_rc < 2
+            ):
+                continue
+            i1_rc, i2_rc = bg0.span_start, bg0.span_end
+            j1_rc, j2_rc = qg0.span_start, qg0.span_end
+            raw_b_rc = tuple(b_toks[i1_rc : i1_rc + per_rc])
+            raw_q_rc = tuple(q_toks[j1_rc : j1_rc + per_rc])
+            if (
+                None in raw_b_rc
+                or None in raw_q_rc
+                or len(set(raw_b_rc)) != per_rc
+                or _find_rotation_shift(raw_b_rc, raw_q_rc) <= 0  # type: ignore[arg-type]
+            ):
+                continue
+            if all(
+                i1_rc <= b_bounds[tk_rc[0]][0]
+                and b_bounds[tk_rc[0]][1] < i2_rc
+                and j1_rc <= q_bounds[tk_rc[0]][0]
+                and q_bounds[tk_rc[0]][1] < j2_rc
+                for tk_rc in raw_b_rc  # type: ignore[union-attr]
+            ):
+                min_step_bp_rc = min(b_lens_p2[i1_rc : i1_rc + per_rc])
+                box_bp_cap_rc = (
+                    ref_cum_p2[i2_rc] - ref_cum_p2[i1_rc] - min_step_bp_rc
+                )
+                for tk_rc in raw_b_rc:
+                    assert tk_rc is not None
+                    rotated_equal_cap[tk_rc] = (
+                        i1_rc,
+                        i2_rc,
+                        j1_rc,
+                        j2_rc,
+                        box_bp_cap_rc,
+                    )
+
         for tk_d, b_ps_d, q_ps_d in deferred_step_tokens:
             req_b = len(b_ps_d)
             req_q = len(q_ps_d)
@@ -7575,6 +7622,24 @@ def _solve_window_fallback_core(
                     saturated_all = False
                     break
             if not saturated_all:
+                rc_info = rotated_equal_cap.get(tk_d)
+                if rc_info is not None:
+                    rc_bi, rc_be, rc_qi, rc_qe, rc_cap = rc_info
+                    if all(
+                        sum(
+                            (
+                                ref_cum_p2[min(e_d.i2, rc_be, rc_qe + (e_d.i1 - e_d.j1))]
+                                - ref_cum_p2[max(e_d.i1, rc_bi, rc_qi + (e_d.i1 - e_d.j1))]
+                            )
+                            for e_d in ch_d
+                            if e_d.kind == "STEP_MATCH"
+                            and min(e_d.i2, rc_be, rc_qe + (e_d.i1 - e_d.j1))
+                            > max(e_d.i1, rc_bi, rc_qi + (e_d.i1 - e_d.j1))
+                        )
+                        >= rc_cap
+                        for ch_d in complete_t_paths
+                    ):
+                        continue
                 ub_lo, ub_hi = b_ps_d[0], b_ps_d[-1] + 1
                 uq_lo_d, uq_hi_d = q_ps_d[0], q_ps_d[-1] + 1
                 nid_d = tk_d[0]
