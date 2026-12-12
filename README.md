@@ -1,6 +1,6 @@
 # PanFlat v1
 
-For local SV solver changes, read the [algorithm and review specification](docs/PANFLAT_SV_SPEC.md) and [implementation plan](docs/superpowers/plans/2026-12-12-panflat-sv-equivalence.md). The [seven acceptance cases](tests/acceptance/sv_fallback_contract.py) run separately with `python -m pytest -q tests/acceptance/sv_fallback_contract.py`. Four expose known discrepancies at `31f1fa3`.
+For local SV solver changes, read the [algorithm and review specification](docs/PANFLAT_SV_SPEC.md) and [implementation plan](docs/superpowers/plans/2026-12-12-panflat-sv-equivalence.md). The [seven acceptance cases](tests/acceptance/test_sv_fallback_contract.py) run in default pytest collection and directly via `python -m pytest -q tests/acceptance/test_sv_fallback_contract.py --tb=short --show-capture=no`.
 
 **PanFlat v1** is a chromosome-by-chromosome PGGB pangenome graph linearizer (`panflat build`, `panflat verify`, `panflat merge`) written in Python ≥ 3.10. Using a reference path as its backbone, PanFlat merges ≥ 50 bp non-reference sequences in-situ via **Path-Relative Recursive Linearization**, augmented with:
 

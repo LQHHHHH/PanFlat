@@ -1,7 +1,7 @@
-"""Run explicitly with python -m pytest -q tests/acceptance/sv_fallback_contract.py.
+"""Acceptance contract suite verified in default pytest collection.
 
-These are release criteria for the next solver change. Four cases fail on the
-2026-12-12 baseline. Move the file to test_sv_fallback_contract.py once green.
+Run explicitly or as part of default pytest:
+``python -m pytest -q tests/acceptance/test_sv_fallback_contract.py --tb=short --show-capture=no``
 """
 
 from pathlib import Path

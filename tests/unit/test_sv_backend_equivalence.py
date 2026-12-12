@@ -941,3 +941,131 @@ def test_randomized_small_window_three_way_equivalence() -> None:
             check_score=True,
             label=f"rand_trial_{trial}",
         )
+
+
+def test_synchronous_resegmentation_equivalence(tmp_path: Path) -> None:
+    """§5.2: Synchronous order- & orient-preserving re-segmentation keeps exact bp & genotypes."""
+    import panflat.linearizer as lin_mod
+
+    for unit_bp, cuts, copies, with_snp, exp_end in (
+        (420, (6, 7), 10, False, 80 + 420 * 10),
+        (272, (16, 17), 25, True, 80 + 272 * 25),
+    ):
+        unit_seq = make_complex_seq(unit_bp, 9500 + unit_bp)
+        l_seq = make_complex_seq(80, 9510)
+        r_seq = make_complex_seq(80, 9520)
+        observed_by_k: list[list[tuple[str, int, int, dict[str, str]]]] = []
+        for k_parts in cuts:
+            base, rem = divmod(unit_bp, k_parts)
+            sizes = [base + (1 if i < rem else 0) for i in range(k_parts)]
+            b = SyntheticInputBuilder(tmp_path / f"reseg_{unit_bp}_{k_parts}")
+            b.add_node("L", l_seq)
+            b.add_node("R", r_seq)
+            pos = 0
+            u_nodes: list[str] = []
+            for idx, sz in enumerate(sizes):
+                nid = f"U{idx}"
+                b.add_node(nid, unit_seq[pos : pos + sz])
+                u_nodes.append(nid)
+                pos += sz
+            if with_snp:
+                b.add_node("SX", "A")
+                b.add_node("SY", "C")
+            ref_nodes = ["L"] + u_nodes * copies + (["SX", "R"] if with_snp else ["R"])
+            alt_nodes = ["L"] + u_nodes * (copies + 1) + (["SY", "R"] if with_snp else ["R"])
+            b.set_ref_path("Ref#1#Chr01", [f"{n}+" for n in ref_nodes])
+            b.add_path("Alt#1#Chr01", [f"{n}+" for n in alt_nodes])
+            inputs = b.write(f"reseg_{unit_bp}_{k_parts}")
+            cfg = BuildConfig(
+                gfa=str(inputs.gfa_path),
+                ref_fa=str(inputs.ref_fa_path),
+                backbone_prefix=inputs.backbone_prefix,
+                out_prefix=str(inputs.out_prefix),
+            )
+            graph = load_and_validate_inputs(cfg)
+            res = lin_mod.run_chromosome_pipeline(graph, cfg)
+            evs = [
+                (e.event_type, e.ref_start, e.ref_end, e.genotypes)
+                for e in res.sv_events
+            ]
+            assert evs == [("CNV", 80, exp_end, {"Ref#1": str(copies), "Alt#1": str(copies + 1)})]
+            observed_by_k.append(evs)
+        assert observed_by_k[0] == observed_by_k[1]
+
+
+def test_extreme_lengths_thresholds_and_node_renaming(tmp_path: Path) -> None:
+    """§5.2: Extreme copy ratios (385<->1/0), 49/50/51bp thresholds, and node-ID renaming invariance."""
+    import panflat.linearizer as lin_mod
+
+    # 1. Extreme ratios in full pipeline
+    nodes_ex = {n: make_complex_seq(80, 9600 + i) for i, n in enumerate("LAR")}
+    for label, ref_n, alt_n, exp_evs in (
+        ("385to1", ["L"] + ["A"] * 385 + ["R"], ["L", "A", "R"], [("CNV", 80, 80 + 385 * 80, {"Ref#1": "385", "Alt#1": "1"})]),
+        ("1to385", ["L", "A", "R"], ["L"] + ["A"] * 385 + ["R"], [("CNV", 80, 160, {"Ref#1": "1", "Alt#1": "385"})]),
+        ("385to0", ["L"] + ["A"] * 385 + ["R"], ["L", "R"], [("DEL", 80, 80 + 385 * 80, {"Ref#1": "0", "Alt#1": "1"})]),
+    ):
+        b = SyntheticInputBuilder(tmp_path / label)
+        for k, v in nodes_ex.items():
+            b.add_node(k, v)
+        b.set_ref_path("Ref#1#Chr01", [f"{n}+" for n in ref_n])
+        b.add_path("Alt#1#Chr01", [f"{n}+" for n in alt_n])
+        inp = b.write(label)
+        cfg = BuildConfig(
+            gfa=str(inp.gfa_path),
+            ref_fa=str(inp.ref_fa_path),
+            backbone_prefix=inp.backbone_prefix,
+            out_prefix=str(inp.out_prefix),
+        )
+        res = lin_mod.run_chromosome_pipeline(load_and_validate_inputs(cfg), cfg)
+        assert [
+            (e.event_type, e.ref_start, e.ref_end, e.genotypes)
+            for e in res.sv_events
+        ] == exp_evs, label
+
+    # 2. 49 / 50 / 51 bp min_sv_len boundary equivalence (CNV and DEL)
+    scfg = ShadowSolverConfig()
+    for sz in (49, 50, 51):
+        nodes_b = {
+            "A": make_complex_seq(sz, 9700 + sz),
+            "D": make_complex_seq(sz, 9800 + sz),
+            "B": make_complex_seq(80, 9900 + sz),
+        }
+        p_cnv = WindowProblem(make_steps("AA"), make_steps("AAA"), nodes_b, 1, 80)
+        d_c, f_c = compare_window(p_cnv, scfg, check_fallback=True, check_score=True, label=f"bp{sz}_cnv")
+        assert (len(d_c.unambiguous_cnvs) == 1) == (sz >= 50)
+        assert (len(d_c.subthreshold_cnvs) == 1) == (sz < 50)
+        p_del = WindowProblem(make_steps("BD"), make_steps("B"), nodes_b, 1, 80)
+        d_d, _ = compare_window(p_del, scfg, check_fallback=True, check_score=True, label=f"bp{sz}_del")
+        assert (len(d_d.unambiguous_dels) == 1) == (sz >= 50)
+
+    # 3. Bijective node-ID renaming invariance (exact bp coords, scores, counts & genotypes)
+    nodes_r = _contract_nodes("C")
+    rename_map = {"L": "N90", "R": "N10", "A": "N50", "B": "N20", "C": "N40", "D": "N70", "E": "N30", "X": "N05", "Z": "N60"}
+    nodes_ren = {rename_map[k]: v for k, v in nodes_r.items()}
+    for lbl, r_s, a_s, big in (
+        ("ren_tie", "AADAAEAA", "AAAAAAXA", False),
+        ("ren_copy", "AADAAEAA", "AXAAAAAAXA", False),
+        ("ren_big", "A" * 5 + "D" + "A" * 58, "A" * 63, True),
+    ):
+        p1 = WindowProblem(make_steps(r_s), make_steps(a_s), nodes_r, 1, 80)
+        p2 = WindowProblem(
+            tuple(Step(rename_map[st.node_id], st.orient) for st in p1.ref_steps),
+            tuple(Step(rename_map[st.node_id], st.orient) for st in p1.branch_steps),
+            nodes_ren,
+            1,
+            80,
+        )
+        cfg_cmp = _relaxed_dag_cfg() if big else scfg
+        d1, f1 = compare_window(p1, scfg, dag_cfg=cfg_cmp, check_fallback=True, check_score=True, label=f"{lbl}_1")
+        d2, f2 = compare_window(p2, scfg, dag_cfg=cfg_cmp, check_fallback=True, check_score=True, label=f"{lbl}_2")
+        assert d1.optimal_score == d2.optimal_score
+        assert d1.unambiguous_dels == d2.unambiguous_dels
+        assert d1.has_del_ambiguity == d2.has_del_ambiguity
+        assert [(c.r_lo, c.r_hi, c.k_ref, c.k_alt, c.unit_bp) for c in d1.unambiguous_cnvs] == [
+            (c.r_lo, c.r_hi, c.k_ref, c.k_alt, c.unit_bp) for c in d2.unambiguous_cnvs
+        ]
+        assert [(a[0], a[1], len(a[2])) for a in d1.ambiguous_cnv_loci] == [
+            (a[0], a[1], len(a[2])) for a in d2.ambiguous_cnv_loci
+        ]
+        assert f1 is not None and f2 is not None
+        assert f1.optimal_score == f2.optimal_score

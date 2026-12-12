@@ -1,10 +1,10 @@
 # PanFlat 局部 SV 求解与分型规范
 
-版本 1.0 · 2026-12-12 · 适用基线 `31f1fa3` · 状态为**待实施的验收规范**。旧版算法审查基线为 `07229ef`。两者都保留在 Git 历史中。
+版本 1.0 · 2026-12-12 · 基线 `31f1fa3` / 审查基准 `5f2cad6` · 7 项定向验收已并入常规回归。旧版算法审查基线为 `07229ef`。两者都保留在 Git 历史中。
 
 **交给实现者的任务**　保留 PGGB 有向路径、精确 DAG 的事件语义和现有输出契约。优先修复大窗口回退中的两类错误。在默认资源限制下，第 3 节七个场景必须全部得到指定结果。一般窗口证据不足时要明确未知，不能凭不完整候选集报告确定事件或参考型。代码实施步骤见[分步计划](superpowers/plans/2026-12-12-panflat-sv-equivalence.md)。
 
-**交给审查者的判断标准**　先核对固定答案，再检查所有最优解释、未解范围和资源使用。已有 734 项测试通过，另有 [7 项定向验收](../tests/acceptance/sv_fallback_contract.py) 中 4 项失败。旧[修复记录](superpowers/plans/2026-12-12-panflat-sv-fallback.md)的完成标记只覆盖当时的样例。这里规定的答案是 PanFlat 模型的输出要求，不代表能从重复序列确定真实的突变历史。
+**交给审查者的判断标准**　先核对固定答案，再检查所有最优解释、未解范围和资源使用。已将 [7 项定向验收](../tests/acceptance/test_sv_fallback_contract.py) 纳入默认 pytest 回归。旧[修复记录](superpowers/plans/2026-12-12-panflat-sv-fallback.md)的完成标记只覆盖当时的样例。这里规定的答案是 PanFlat 模型的输出要求，不代表能从重复序列确定真实的突变历史。
 
 ## 1. 范围与代码入口
 
@@ -69,7 +69,7 @@
 
 ## 3. 七个可执行的验收场景
 
-运行 [sv_fallback_contract.py](../tests/acceptance/sv_fallback_contract.py)。每行均有外锚 L、R，方向全为正。除 X 为单碱基 G、Z 为单碱基 C 外，其他节点各 80 bp。数字上标表示完整重复次数。D₁ = DEL [240,320)，D₂ = DEL [480,560)，M = CNV [320,480) 2→4。表中列出**全部**预期事件，DEL 的 Ref/Alt 为 0/1，CNV 箭头两侧为 Ref/Alt 份数。
+运行 [test_sv_fallback_contract.py](../tests/acceptance/test_sv_fallback_contract.py)。每行均有外锚 L、R，方向全为正。除 X 为单碱基 G、Z 为单碱基 C 外，其他节点各 80 bp。数字上标表示完整重复次数。D₁ = DEL [240,320)，D₂ = DEL [480,560)，M = CNV [320,480) 2→4。表中列出**全部**预期事件，DEL 的 Ref/Alt 为 0/1，CNV 箭头两侧为 Ref/Alt 份数。
 
 | 用例 ID | B → Q，省略外锚 | 预期 | 基线默认结果 |
 |---|---|---|---|
@@ -148,13 +148,13 @@
 Python ≥ 3.10，使用项目声明的 numpy、edlib、mappy、pytest。新环境可运行 `python -m pip install -e '.[dev]'`。
 
 ```bash
-python -m pytest -q tests/acceptance/sv_fallback_contract.py --tb=short --show-capture=no
-python -m pytest -q tests/unit/test_fallback_*.py tests/unit/test_del_ambiguity_intervals.py tests/unit/test_local_sv_shadow_solver.py
+python -m pytest -q tests/acceptance/test_sv_fallback_contract.py --tb=short --show-capture=no
+python -m pytest -q tests/unit/test_fallback_*.py tests/unit/test_del_ambiguity_intervals.py tests/unit/test_local_sv_shadow_solver.py tests/unit/test_sv_backend_equivalence.py
 python -m pytest -q --tb=short -p no:cacheprovider
 git diff --check
 ```
 
-首条命令故意单独运行，基线应显示 `4 failed, 3 passed`，失败 ID 必须与第 3 节一致。它会调用真实 CLI、检查全局不变量、核对默认内存管线，再运行禁止回退的放宽预算 DAG 并与固定答案比较。若放宽 DAG 没有执行、发生回退或固定答案不符，应先定位比较基准。现有默认 pytest 不收集这组待修样例。**实现完毕要求 7/7 通过**，随后将文件重命名为 `tests/acceptance/test_sv_fallback_contract.py` 并更新所有运行命令，纳入常规回归，禁止跳过、改成 xfail 或删减预期。
+7/7 验收通过后已将文件重命名为 `tests/acceptance/test_sv_fallback_contract.py` 纳入常规回归；它会调用真实 CLI、检查全局不变量、核对默认内存管线，再运行禁止回退的放宽预算 DAG 并与固定答案比较。禁止跳过、改成 xfail 或删减预期。
 
 ### 5.2 防回归矩阵
 
