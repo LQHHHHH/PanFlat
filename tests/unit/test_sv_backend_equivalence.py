@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
@@ -460,10 +461,8 @@ def test_comparator_passes_on_small_controls() -> None:
             ref_rank_offset=1,
             ref_bp_offset=80,
         )
-        compare_window(prob, cfg, check_fallback=True, check_score=False, label=label)
+        compare_window(prob, cfg, check_fallback=True, check_score=True, label=label)
 
-    # On baseline 31f1fa3, DAG and exhaustive oracle match on tie/copy controls
-    # (forced fallback parity for tie/copy is added and checked in Task C).
     for label, ref_s, alt_s in (
         ("tie-control-dag-ex", "AADAAEAA", "AAAAAAXA"),
         ("copy-control-dag-ex", "AADAAEAA", "AXAAAAAAXA"),
@@ -475,7 +474,7 @@ def test_comparator_passes_on_small_controls() -> None:
             ref_rank_offset=1,
             ref_bp_offset=80,
         )
-        compare_window(prob, cfg, check_fallback=False, check_score=False, label=label)
+        compare_window(prob, cfg, check_fallback=True, check_score=True, label=label)
 
 
 @pytest.mark.parametrize(
@@ -521,7 +520,7 @@ def test_composite_phase_and_split_equivalence(
         ShadowSolverConfig(),
         dag_cfg=relaxed_dag_cfg,
         check_fallback=True,
-        check_score=False,
+        check_score=True,
         label=label,
     )
 
@@ -562,7 +561,7 @@ def test_tie_keeps_both_loci_ambiguous(label: str, ref_s: str, alt_s: str) -> No
         ShadowSolverConfig(),
         dag_cfg=_relaxed_dag_cfg(),
         check_fallback=True,
-        check_score=False,
+        check_score=True,
         label=label,
     )
     assert len(dag.ambiguous_cnv_loci) == 2
@@ -595,7 +594,7 @@ def test_copy_preserves_internal_breaks(label: str, ref_s: str, alt_s: str) -> N
         ShadowSolverConfig(),
         dag_cfg=_relaxed_dag_cfg(),
         check_fallback=True,
-        check_score=False,
+        check_score=True,
         label=label,
     )
 
@@ -690,7 +689,7 @@ def test_cross_boundary_refusal_and_cross_segment_rescue() -> None:
             ShadowSolverConfig(),
             dag_cfg=_relaxed_dag_cfg(),
             check_fallback=True,
-            check_score=False,
+            check_score=True,
             label=f"cross_segment_rescue_zy_h={with_h}",
         )
         expected_del = () if with_h else ((80, 160),)
@@ -732,6 +731,207 @@ def test_cross_boundary_refusal_and_cross_segment_rescue() -> None:
         ShadowSolverConfig(),
         dag_cfg=_relaxed_dag_cfg(),
         check_fallback=True,
-        check_score=False,
+        check_score=True,
         label="shared_a_ab_ac",
     )
+
+
+def test_inversion_breaks_graph_tie() -> None:
+    nodes = _contract_nodes()
+    nodes["X"] = make_complex_seq(80, 7601)
+    for label, ref_s, alt_s, exp_r_lo, exp_r_hi in (
+        ("inv-fwd", "X+A+A+B+B+", "B+B+B+X-A+A+A+", 2, 4),
+        ("inv-mirror", "B+B+A+A+X+", "A+A+A+X-B+B+B+", 3, 5),
+    ):
+        prob = WindowProblem(
+            ref_steps=make_steps(ref_s),
+            branch_steps=make_steps(alt_s),
+            nodes=nodes,
+            ref_rank_offset=1,
+            ref_bp_offset=80,
+        )
+        dag, fb = compare_window(
+            prob, ShadowSolverConfig(), check_fallback=True, check_score=True, label=label
+        )
+        assert dag.optimal_score == (400, 160, 160, 0, 400, -3), label
+        assert [(c.r_lo, c.r_hi, c.unit_tokens, c.k_ref, c.k_alt) for c in dag.unambiguous_cnvs] == [
+            (exp_r_lo, exp_r_hi, (("A", "+"),), 2, 3)
+        ], label
+        assert fb is not None and fb.unambiguous_cnvs == dag.unambiguous_cnvs
+
+    # Large fallback version where cells > 4225
+    prob_lg = WindowProblem(
+        ref_steps=make_steps("X+" + "A+" * 35 + "B+" * 35),
+        branch_steps=make_steps("B+" * 36 + "X-" + "A+" * 36),
+        nodes=nodes,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    dag_lg, fb_lg = compare_window(
+        prob_lg,
+        ShadowSolverConfig(),
+        dag_cfg=_relaxed_dag_cfg(),
+        check_fallback=True,
+        check_score=True,
+        label="inv-large",
+    )
+    assert [(c.r_lo, c.r_hi, c.k_ref, c.k_alt) for c in dag_lg.unambiguous_cnvs] == [
+        (2, 37, 35, 36)
+    ]
+    assert fb_lg is not None and fb_lg.unambiguous_cnvs == dag_lg.unambiguous_cnvs
+
+
+def test_homology_precedes_tandem_span() -> None:
+    nodes = _contract_nodes("CH")
+    nodes["A"] = make_complex_seq(160, 7701)
+    nodes["H"] = nodes["D"]
+    for label, ref_s, alt_s, exp_r_lo in (
+        ("hom-fwd", "DACBBB", "BBBBHACC", 3),
+        ("hom-mirror", "BBBCAD", "CCAHBBBB", 4),
+    ):
+        prob = WindowProblem(
+            ref_steps=make_steps(ref_s),
+            branch_steps=make_steps(alt_s),
+            nodes=nodes,
+            ref_rank_offset=1,
+            ref_bp_offset=80,
+        )
+        dag, fb = compare_window(
+            prob, ShadowSolverConfig(), check_fallback=True, check_score=True, label=label
+        )
+        assert dag.optimal_score == (560, 240, 0, 160, 240, -4), label
+        assert [(c.r_lo, c.r_hi, c.unit_tokens, c.k_ref, c.k_alt) for c in dag.unambiguous_cnvs] == [
+            (exp_r_lo, exp_r_lo + 1, (("C", "+"),), 1, 2)
+        ], label
+        assert dag.unambiguous_dels == ()
+        assert fb is not None and fb.unambiguous_dels == ()
+
+    # Large fallback variant: A=80bp, C->C^2 + A^32 ties B^33->B^34 on (S1, S2) = (5360, 2640),
+    # while HOMOLOG_BLOCK(D<->H) gives S4=160 > 0 preceding S5=5360.
+    nodes_lg = _contract_nodes("CH")
+    nodes_lg["H"] = nodes_lg["D"]
+    prob_lg = WindowProblem(
+        ref_steps=make_steps("D" + "A" * 32 + "C" + "B" * 33),
+        branch_steps=make_steps("B" * 34 + "H" + "A" * 32 + "CC"),
+        nodes=nodes_lg,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    dag_lg, fb_lg = compare_window(
+        prob_lg,
+        ShadowSolverConfig(),
+        dag_cfg=replace(
+            _relaxed_dag_cfg(),
+            max_homolog_align_calls=50_000,
+            max_homolog_pair_checks=2_000_000,
+        ),
+        check_fallback=True,
+        check_score=True,
+        label="hom-large",
+    )
+    assert dag_lg.optimal_score == (5360, 2640, 0, 160, 240, -4)
+    assert [(c.r_lo, c.r_hi, c.unit_tokens, c.k_ref, c.k_alt) for c in dag_lg.unambiguous_cnvs] == [
+        (34, 35, (("C", "+"),), 1, 2)
+    ]
+    assert fb_lg is not None and fb_lg.unambiguous_dels == ()
+
+
+def test_equal_bound_preserves_alternative() -> None:
+    nodes_base = _contract_nodes("CH")
+    nodes_base["D1"] = make_complex_seq(80, 8101)
+    nodes_base["D2"] = nodes_base["D1"]
+    nodes_base["H1"] = nodes_base["D1"]
+    permuted_nodes = {
+        "B": nodes_base["A"],
+        "A": nodes_base["B"],
+        "C": nodes_base["A"],
+        "D": nodes_base["D"],
+        "D1": nodes_base["D1"],
+        "D2": nodes_base["D2"],
+        "H1": nodes_base["H1"],
+    }
+    cases = [
+        ("cross-eq", "AABB", "BBBAAA", "BBAA", "AAABBB"),
+        ("del-eq", "AAADAAA", "AAAAAAA", "CCCDCCC", "CCCCCCC"),
+        ("hom-eq", ("D1", "D2"), ("H1",), None, None),
+    ]
+    for label, r1, a1, r2, a2 in cases:
+        ref_st1 = tuple(Step(x, "+") for x in r1)
+        alt_st1 = tuple(Step(x, "+") for x in a1)
+        dag1, fb1 = compare_window(
+            WindowProblem(ref_st1, alt_st1, nodes_base, 1, 80),
+            ShadowSolverConfig(),
+            check_fallback=True,
+            check_score=True,
+            label=f"{label}-p1",
+        )
+        assert dag1.n_optimal_paths >= 2, label
+        assert fb1 is not None and fb1.optimal_score == dag1.optimal_score
+        if label == "hom-eq":
+            assert fb1.has_del_ambiguity and fb1.unambiguous_dels == ()
+        if r2 is not None and a2 is not None:
+            dag2, fb2 = compare_window(
+                WindowProblem(make_steps(r2), make_steps(a2), permuted_nodes, 1, 80),
+                ShadowSolverConfig(),
+                check_fallback=True,
+                check_score=True,
+                label=f"{label}-p2",
+            )
+            assert dag2.optimal_score == dag1.optimal_score
+            assert dag2.n_optimal_paths == dag1.n_optimal_paths
+            assert dag2.has_del_ambiguity == dag1.has_del_ambiguity
+            assert dag2.unambiguous_dels == dag1.unambiguous_dels
+            assert len(dag2.ambiguous_cnv_loci) == len(dag1.ambiguous_cnv_loci)
+
+
+def test_randomized_small_window_three_way_equivalence() -> None:
+    rng = random.Random(20261212)
+    base_lens = {"P25": 25, "P49": 49, "P50": 50, "P51": 51, "U": 80, "V": 80, "W": 80, "D": 80}
+    nodes = {nid: make_complex_seq(ln, 9100 + idx) for idx, (nid, ln) in enumerate(base_lens.items())}
+    nodes["H"] = nodes["D"]
+    pool = ("U", "V", "W", "D", "H", "P25", "P49", "P50", "P51")
+    cfg = ShadowSolverConfig()
+
+    for trial in range(300):
+        m_t = rng.randint(0, 7)
+        n_t = rng.randint(0, 7)
+
+        def _gen_side(k_steps: int) -> tuple[Step, ...]:
+            out: list[Step] = []
+            while len(out) < k_steps:
+                mode = rng.random()
+                if mode < 0.25 and k_steps - len(out) >= 2:
+                    # Composite repeat (U V)
+                    o1 = "-" if rng.random() < 0.2 else "+"
+                    o2 = "-" if rng.random() < 0.2 else "+"
+                    out.append(Step("U", o1))  # type: ignore[arg-type]
+                    out.append(Step("V", o2))  # type: ignore[arg-type]
+                elif mode < 0.35:
+                    nid = rng.choice(("U", "V", "W", "P50", "P51"))
+                    ln = len(nodes[nid])
+                    s0 = rng.randint(0, ln // 2)
+                    s1 = rng.randint(s0 + 1, ln)
+                    if s0 == 0 and s1 == ln:
+                        out.append(Step(nid, "+"))
+                    else:
+                        out.append(Step(nid, "+", is_partial=True, slice_start=s0, slice_end=s1))
+                else:
+                    nid = rng.choice(pool)
+                    ori = "-" if rng.random() < 0.25 else "+"
+                    out.append(Step(nid, ori))  # type: ignore[arg-type]
+            return tuple(out)
+
+        prob = WindowProblem(
+            ref_steps=_gen_side(m_t),
+            branch_steps=_gen_side(n_t),
+            nodes=nodes,
+            ref_rank_offset=1,
+            ref_bp_offset=80,
+        )
+        compare_window(
+            prob,
+            cfg,
+            check_fallback=True,
+            check_score=True,
+            label=f"rand_trial_{trial}",
+        )
