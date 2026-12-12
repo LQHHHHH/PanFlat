@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 import pytest
 
 import panflat.linearizer as lin
-from panflat.gfa_io import spell_steps
+from panflat.gfa_io import load_and_validate_inputs, spell_steps
 from panflat.local_sv_solver import (
     ShadowSolverConfig,
     WindowProblem,
@@ -20,8 +21,8 @@ from panflat.local_sv_solver import (
     solve_window_dag,
     solve_window_exhaustive_oracle,
 )
-from panflat.models import Step
-from tests.e2e.helpers import make_complex_seq
+from panflat.models import BuildConfig, Step
+from tests.e2e.helpers import SyntheticInputBuilder, make_complex_seq
 
 
 def make_steps(spec: str) -> tuple[Step, ...]:
@@ -155,6 +156,31 @@ def assert_backend_results_equal(
         assert cand_res.optimal_score == ref_res.optimal_score, label
 
 
+def _run_forced_fallback(prob: WindowProblem, cfg: ShadowSolverConfig) -> Any:
+    if prob.ref_rank_offset < 1:
+        raise ValueError("forced fallback requires ref_rank_offset >= 1")
+    graph = make_fallback_graph(
+        prob.ref_steps,
+        dict(prob.nodes),
+        ref_rank_offset=prob.ref_rank_offset,
+        ref_bp_offset=prob.ref_bp_offset,
+    )
+    anc_l = prob.ref_rank_offset - 1
+    anc_r = prob.ref_rank_offset + len(prob.ref_steps)
+    return lin._solve_window_fallback_on_slices(
+        r_slice=prob.ref_steps,
+        b_slice=prob.branch_steps,
+        anc_l_w=anc_l,
+        anc_r_w=anc_r,
+        kept_tup=(0,),
+        is_single_full=True,
+        mh_w=False,
+        fb_reason="differential_compare",
+        graph=graph,
+        config=cfg,
+    )
+
+
 def compare_window(
     prob: WindowProblem,
     cfg: ShadowSolverConfig,
@@ -180,28 +206,7 @@ def compare_window(
 
     fb = None
     if check_fallback:
-        if prob.ref_rank_offset < 1:
-            raise ValueError("compare_window with check_fallback=True requires ref_rank_offset >= 1")
-        graph = make_fallback_graph(
-            prob.ref_steps,
-            dict(prob.nodes),
-            ref_rank_offset=prob.ref_rank_offset,
-            ref_bp_offset=prob.ref_bp_offset,
-        )
-        anc_l = prob.ref_rank_offset - 1
-        anc_r = prob.ref_rank_offset + len(prob.ref_steps)
-        fb = lin._solve_window_fallback_on_slices(
-            r_slice=prob.ref_steps,
-            b_slice=prob.branch_steps,
-            anc_l_w=anc_l,
-            anc_r_w=anc_r,
-            kept_tup=(0,),
-            is_single_full=True,
-            mh_w=False,
-            fb_reason="differential_compare",
-            graph=graph,
-            config=cfg,
-        )
+        fb = _run_forced_fallback(prob, cfg)
         assert_backend_results_equal(
             dag, fb, check_score=check_score, label=f"{label}:fb_vs_dag"
         )
@@ -518,4 +523,215 @@ def test_composite_phase_and_split_equivalence(
         check_fallback=True,
         check_score=False,
         label=label,
+    )
+
+
+def _relaxed_dag_cfg() -> ShadowSolverConfig:
+    return ShadowSolverConfig(
+        dag_max_state_cells=25_000,
+        dag_max_edges=150_000,
+        max_enumerated_optimal_paths=10_000,
+        dag_max_steps_per_side=200,
+        max_homolog_align_calls=10_000,
+        max_homolog_pair_checks=5_000_000,
+    )
+
+
+@pytest.mark.parametrize(
+    "label,ref_s,alt_s",
+    [
+        ("tie-control", "AADAAEAA", "AAAAAAXA"),
+        ("tie-tail58", "AADAAEAA" + "Z" * 58, "AAAAAAXA" + "Z" * 58),
+        ("tie-prefix30", "Z" * 30 + "AADAAEAA", "Z" * 30 + "AAAAAAXA"),
+        ("tie-tail70", "AADAAEAA" + "Z" * 70, "AAAAAAXA" + "Z" * 70),
+        ("tie-mirror", "AAEAADAA" + "Z" * 58, "AXAAAAAA" + "Z" * 58),
+        ("tie-non-disjoint-tail", "AADAAEAA" + "Y" * 58 + "A", "AAAAAAXA" + "Y" * 58 + "A"),
+    ],
+)
+def test_tie_keeps_both_loci_ambiguous(label: str, ref_s: str, alt_s: str) -> None:
+    nodes = _contract_nodes("Y")
+    prob = WindowProblem(
+        ref_steps=make_steps(ref_s),
+        branch_steps=make_steps(alt_s),
+        nodes=nodes,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    dag, _ = compare_window(
+        prob,
+        ShadowSolverConfig(),
+        dag_cfg=_relaxed_dag_cfg(),
+        check_fallback=True,
+        check_score=False,
+        label=label,
+    )
+    assert len(dag.ambiguous_cnv_loci) == 2
+    assert dag.unambiguous_cnvs == ()
+    assert len(dag.unambiguous_dels) == 2
+
+
+@pytest.mark.parametrize(
+    "label,ref_s,alt_s",
+    [
+        ("copy-control", "AADAAEAA", "AXAAAAAAXA"),
+        ("copy-tail58", "AADAAEAA" + "Z" * 58, "AXAAAAAAXA" + "Z" * 58),
+        ("copy-prefix58", "Z" * 58 + "AADAAEAA", "Z" * 58 + "AXAAAAAAXA"),
+        ("copy-shifted-x", "AADAAEAA" + "Z" * 58, "AAXAAAAAAXA" + "Z" * 58),
+        ("copy-b-split", "A" * 50, "A" * 20 + "X" + "A" * 30),
+        ("copy-non-disjoint-tail", "AADAAEAA" + "Y" * 58 + "A", "AXAAAAAAXA" + "Y" * 58 + "A"),
+    ],
+)
+def test_copy_preserves_internal_breaks(label: str, ref_s: str, alt_s: str) -> None:
+    nodes = _contract_nodes("Y")
+    prob = WindowProblem(
+        ref_steps=make_steps(ref_s),
+        branch_steps=make_steps(alt_s),
+        nodes=nodes,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    compare_window(
+        prob,
+        ShadowSolverConfig(),
+        dag_cfg=_relaxed_dag_cfg(),
+        check_fallback=True,
+        check_score=False,
+        label=label,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,alt_core,expected_a2",
+    [
+        ("tie", "AAAAAAXA", "."),
+        ("copy", "AXAAAAAAXA", "4"),
+    ],
+)
+def test_third_sample_cnv_activation_on_tie_and_copy(
+    tmp_path: Path, mode: str, alt_core: str, expected_a2: str
+) -> None:
+    builder = SyntheticInputBuilder(tmp_path)
+    special = {"X": "G", "Z": "C"}
+    for idx, nid in enumerate("LRABDEXZ"):
+        builder.add_node(nid, special.get(nid, make_complex_seq(80, 1700 + idx)))
+
+    def _p(seq: str) -> list[str]:
+        return [c + "+" for c in "L" + seq + "R"]
+
+    tail = "Z" * 58
+    builder.set_ref_path("Ref#1#Chr01", _p("AADAAEAA" + "BB" + tail))
+    builder.add_path("Alt#1#Chr01", _p(alt_core + "BB" + tail))
+    builder.add_path("Act1#1#Chr01", _p("AAADAAEAA" + "BB" + tail))
+    builder.add_path("Act2#1#Chr01", _p("AADAAAEAA" + "BB" + tail))
+    builder.add_path("Act3#1#Chr01", _p("AADAAEAAA" + "BB" + tail))
+    builder.add_path("ActB#1#Chr01", _p("AADAAEAA" + "BBB" + tail))
+    inputs = builder.write(f"third_{mode}")
+    cfg = BuildConfig(
+        gfa=str(inputs.gfa_path),
+        ref_fa=str(inputs.ref_fa_path),
+        backbone_prefix=inputs.backbone_prefix,
+        out_prefix=str(inputs.out_prefix),
+    )
+    graph = load_and_validate_inputs(cfg)
+    res = lin.run_chromosome_pipeline(graph, cfg)
+    cnvs = {
+        (e.ref_start, e.ref_end): e.genotypes
+        for e in res.sv_events
+        if e.event_type == "CNV"
+    }
+    assert cnvs[(80, 240)]["Alt#1"] == "."
+    assert cnvs[(320, 480)]["Alt#1"] == expected_a2
+    assert cnvs[(560, 720)]["Alt#1"] == "."
+    assert cnvs[(720, 880)]["Alt#1"] == "2"
+    assert cnvs[(80, 240)]["Act1#1"] == "3"
+    assert cnvs[(320, 480)]["Act2#1"] == "3"
+    assert cnvs[(560, 720)]["Act3#1"] == "3"
+    assert cnvs[(720, 880)]["ActB#1"] == "3"
+
+
+def test_cross_boundary_refusal_and_cross_segment_rescue() -> None:
+    # 1. Shared Z at prefix and suffix: Z^58 must NOT be cut as a mandatory segment
+    nodes = _contract_nodes("C")
+    ref_z = make_steps("ZAADAAEAA" + "Z" * 58)
+    alt_z = make_steps("ZAAAAAAXA" + "Z" * 58)
+    b_toks_z = [(s.node_id, s.orient) for s in ref_z]
+    q_toks_z = [(s.node_id, s.orient) for s in alt_z]
+    segs_z = lin._find_mandatory_disjoint_segments(
+        ref_z, alt_z, b_toks_z, q_toks_z, [len(nodes[s.node_id]) for s in ref_z]
+    )
+    assert segs_z == []
+    prob_z = WindowProblem(ref_z, alt_z, nodes, ref_rank_offset=1, ref_bp_offset=80)
+    compare_window(
+        prob_z,
+        ShadowSolverConfig(),
+        dag_cfg=_relaxed_dag_cfg(),
+        check_fallback=True,
+        check_score=False,
+        label="shared_z_boundary",
+    )
+
+    # 2. Cross-segment 1-to-1 residual rescue across a 66-step mandatory segment.
+    # Use a 66-step repeating 2bp segment (ZY)^33 (67x67 = 4489 > 4225 triggers fallback
+    # by default, while relaxed DAG caches identical substring alignments quickly), and
+    # also verify 66 distinct 80bp nodes M0..M65 in fallback mode.
+    zy_nodes = {
+        "Z": "AC",
+        "Y": "TG",
+        "D": make_complex_seq(80, 3999),
+    }
+    zy_nodes["H"] = zy_nodes["D"]
+    seg_zy = tuple(Step(c, "+") for c in ("Z", "Y") * 33)
+    for with_h in (True, False):
+        ref_zy = (Step("D", "+"),) + seg_zy
+        alt_zy = seg_zy + ((Step("H", "+"),) if with_h else ())
+        prob_zy = WindowProblem(ref_zy, alt_zy, zy_nodes, ref_rank_offset=1, ref_bp_offset=80)
+        dag_zy, fb_zy = compare_window(
+            prob_zy,
+            ShadowSolverConfig(),
+            dag_cfg=_relaxed_dag_cfg(),
+            check_fallback=True,
+            check_score=False,
+            label=f"cross_segment_rescue_zy_h={with_h}",
+        )
+        expected_del = () if with_h else ((80, 160),)
+        assert dag_zy.unambiguous_dels == expected_del
+        assert fb_zy.unambiguous_dels == expected_del
+
+    seg_names = [f"M{i}" for i in range(66)]
+    seg_nodes = {nid: make_complex_seq(80, 3100 + i) for i, nid in enumerate(seg_names)}
+    d_seq = make_complex_seq(80, 3999)
+    seg_nodes["D"] = d_seq
+    seg_nodes["H"] = d_seq
+    for with_h in (True, False):
+        ref_m = (Step("D", "+"),) + tuple(Step(nid, "+") for nid in seg_names)
+        alt_m = tuple(Step(nid, "+") for nid in seg_names) + ((Step("H", "+"),) if with_h else ())
+        segs_m = lin._find_mandatory_disjoint_segments(
+            ref_m,
+            alt_m,
+            [(s.node_id, s.orient) for s in ref_m],
+            [(s.node_id, s.orient) for s in alt_m],
+            [len(seg_nodes[s.node_id]) for s in ref_m],
+        )
+        assert segs_m == [(1, 67, 0, 66)]
+        fb_m = _run_forced_fallback(
+            WindowProblem(ref_m, alt_m, seg_nodes, ref_rank_offset=1, ref_bp_offset=80),
+            ShadowSolverConfig(),
+        )
+        assert fb_m.unambiguous_dels == (() if with_h else ((80, 160),))
+
+    # 3. Overlapping composite units sharing node A
+    prob_ac = WindowProblem(
+        make_steps("AB" * 5 + "AC" * 5),
+        make_steps("AB" * 6 + "AC" * 5),
+        nodes,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    compare_window(
+        prob_ac,
+        ShadowSolverConfig(),
+        dag_cfg=_relaxed_dag_cfg(),
+        check_fallback=True,
+        check_score=False,
+        label="shared_a_ab_ac",
     )

@@ -46,10 +46,18 @@ from panflat.gfa_io import (
 )
 from panflat.local_sv_solver import (
     CNVLocusKey,
+    ScoreTuple,
     ShadowSolverConfig,
     WindowCNVObservation,
     WindowProblem,
+    _ZERO_SCORE,
+    _TransitionEdge,
+    _add_score,
+    _aggregate_compressed_path_projections,
+    _cum_bp_for_steps,
     _find_rotation_shift,
+    _is_maximal_and_unorphaned_tandem_pair,
+    _solve_window_dag_raw,
     solve_window_dag,
 )
 from panflat.models import (
@@ -4327,6 +4335,135 @@ class _FragmentStage4Result:
     micro_ins_ranks: tuple[int, ...] = ()
 
 
+def _find_mandatory_disjoint_segments(
+    r_slice: Sequence[Step],
+    b_slice: Sequence[Step],
+    b_toks: Sequence[tuple[str, str] | None],
+    q_toks: Sequence[tuple[str, str] | None],
+    b_lens: Sequence[int],
+) -> list[tuple[int, int, int, int]]:
+    """
+    Find maximal contiguous full-step positive-length identical segments
+    `(b_s, b_e, q_s, q_e)` whose node IDs occur exclusively inside `[b_s, b_e)`
+    and `[q_s, q_e)` and satisfy strict order-monotonic cross-exclusion on both
+    sides (`O(m + n)` time). Any optimal 6-tuple path MUST consume every step of
+    each returned segment via 1-to-1 `STEP_MATCH`.
+    """
+    m_w = len(b_toks)
+    n_w = len(q_toks)
+    if m_w == 0 or n_w == 0:
+        return []
+
+    if isinstance(r_slice, LazyStepTuple):
+        b_nids = [str(abs(c)) for c in r_slice._codes.tolist()]
+    else:
+        b_nids = [
+            tk[0] if tk is not None else r_slice[idx].node_id
+            for idx, tk in enumerate(b_toks)
+        ]
+    if isinstance(b_slice, LazyStepTuple):
+        q_nids = [str(abs(c)) for c in b_slice._codes.tolist()]
+    else:
+        q_nids = [
+            tk[0] if tk is not None else b_slice[idx].node_id
+            for idx, tk in enumerate(q_toks)
+        ]
+
+    b_min: dict[str, int] = {}
+    b_max: dict[str, int] = {}
+    for idx, nid in enumerate(b_nids):
+        if nid not in b_min:
+            b_min[nid] = idx
+        b_max[nid] = idx
+
+    q_min: dict[str, int] = {}
+    q_max: dict[str, int] = {}
+    for idx, nid in enumerate(q_nids):
+        if nid not in q_min:
+            q_min[nid] = idx
+        q_max[nid] = idx
+
+    pref_b_max_q = [-1] * (m_w + 1)
+    for idx, nid in enumerate(b_nids):
+        cur_q = q_max.get(nid, -1)
+        prev = pref_b_max_q[idx]
+        pref_b_max_q[idx + 1] = cur_q if cur_q > prev else prev
+
+    suff_b_min_q = [n_w + 1] * (m_w + 1)
+    for idx in range(m_w - 1, -1, -1):
+        cur_q = q_min.get(b_nids[idx], n_w + 1)
+        nxt = suff_b_min_q[idx + 1]
+        suff_b_min_q[idx] = cur_q if cur_q < nxt else nxt
+
+    pref_q_max_b = [-1] * (n_w + 1)
+    for idx, nid in enumerate(q_nids):
+        cur_b = b_max.get(nid, -1)
+        prev = pref_q_max_b[idx]
+        pref_q_max_b[idx + 1] = cur_b if cur_b > prev else prev
+
+    suff_q_min_b = [m_w + 1] * (n_w + 1)
+    for idx in range(n_w - 1, -1, -1):
+        cur_b = b_min.get(q_nids[idx], m_w + 1)
+        nxt = suff_q_min_b[idx + 1]
+        suff_q_min_b[idx] = cur_b if cur_b < nxt else nxt
+
+    segs: list[tuple[int, int, int, int]] = []
+    i = 0
+    while i < m_w:
+        tk_i = b_toks[i]
+        nid0 = b_nids[i]
+        if (
+            tk_i is None
+            or b_lens[i] <= 0
+            or b_min[nid0] != i
+            or nid0 not in q_min
+        ):
+            i += 1
+            continue
+        j = q_min[nid0]
+        if tk_i != q_toks[j] or pref_b_max_q[i] >= j or pref_q_max_b[j] >= i:
+            i += 1
+            continue
+
+        max_bi = -1
+        max_qj = -1
+        k = 0
+        found_k = 0
+        while (
+            i + k < m_w
+            and j + k < n_w
+            and b_toks[i + k] is not None
+            and b_toks[i + k] == q_toks[j + k]
+            and b_lens[i + k] > 0
+        ):
+            nid_k = b_nids[i + k]
+            bm_k = b_max[nid_k]
+            qm_k = q_max[nid_k]
+            if bm_k > max_bi:
+                max_bi = bm_k
+            if qm_k > max_qj:
+                max_qj = qm_k
+            k += 1
+            if (
+                max_bi == i + k - 1
+                and max_qj == j + k - 1
+                and suff_b_min_q[i + k] >= j + k
+                and suff_q_min_b[j + k] >= i + k
+            ):
+                found_k = k
+                break
+        if found_k > 0:
+            if segs and segs[-1][1] == i and segs[-1][3] == j:
+                p_bs, _, p_qs, _ = segs[-1]
+                segs[-1] = (p_bs, i + found_k, p_qs, j + found_k)
+            else:
+                segs.append((i, i + found_k, j, j + found_k))
+            i += found_k
+        else:
+            i += 1
+    return segs
+
+
 def _solve_window_fallback_on_slices(
     r_slice: Sequence[Step],
     b_slice: Sequence[Step],
@@ -4339,6 +4476,36 @@ def _solve_window_fallback_on_slices(
     graph: GFAGraph,
     config: BuildConfig,
 ) -> _SolvedContigWindow:
+    res_win, _ = _solve_window_fallback_core(
+        r_slice=r_slice,
+        b_slice=b_slice,
+        anc_l_w=anc_l_w,
+        anc_r_w=anc_r_w,
+        kept_tup=kept_tup,
+        is_single_full=is_single_full,
+        mh_w=mh_w,
+        fb_reason=fb_reason,
+        graph=graph,
+        config=config,
+    )
+    return res_win
+
+
+def _solve_window_fallback_core(
+    r_slice: Sequence[Step],
+    b_slice: Sequence[Step],
+    anc_l_w: int,
+    anc_r_w: int,
+    kept_tup: tuple[int, ...],
+    is_single_full: bool,
+    mh_w: bool,
+    fb_reason: str,
+    graph: GFAGraph,
+    config: BuildConfig,
+    *,
+    _allow_mandatory_split: bool = True,
+    _min_hom_bp_override: int | None = None,
+) -> tuple[_SolvedContigWindow, tuple[tuple[_TransitionEdge, ...], ...] | None]:
     """
     Consensus-preserving atomic-window fallback solver operating directly on the
     coalesced window `(r_slice, b_slice)`:
@@ -4377,15 +4544,34 @@ def _solve_window_fallback_on_slices(
 
     if m_w == 0:
         unm_nids_pure = tuple(sorted(_slice_nids_str(b_slice))) if n_w > 0 else ()
-        return _SolvedContigWindow(
-            anc_l=anc_l_w,
-            anc_r=anc_r_w,
-            member_tdev_indices=kept_tup,
-            is_single_full_tdev=is_single_full,
-            win_has_mh=bool(mh_w),
-            fallback_reason=fb_reason,
-            internal_ins_ranks=(r_lo_w,) if n_w > 0 else (),
-            unmatched_ins_node_ids=unm_nids_pure,
+        pure_ins_edges = (
+            (
+                (
+                    _TransitionEdge(
+                        "INS",
+                        0,
+                        0,
+                        0,
+                        n_w,
+                        (0, 0, 0, 0, 0, -1),
+                    ),
+                ),
+            )
+            if n_w > 0
+            else ((),)
+        )
+        return (
+            _SolvedContigWindow(
+                anc_l=anc_l_w,
+                anc_r=anc_r_w,
+                member_tdev_indices=kept_tup,
+                is_single_full_tdev=is_single_full,
+                win_has_mh=bool(mh_w),
+                fallback_reason=fb_reason,
+                internal_ins_ranks=(r_lo_w,) if n_w > 0 else (),
+                unmatched_ins_node_ids=unm_nids_pure,
+            ),
+            pure_ins_edges,
         )
 
     def _extract_tok_list(
@@ -4423,16 +4609,58 @@ def _solve_window_fallback_on_slices(
                     if end - start >= config.min_sv_len:
                         losses.append((start, end))
                 prev = rank
-            return _SolvedContigWindow(
-                anc_l=anc_l_w,
-                anc_r=anc_r_w,
-                member_tdev_indices=kept_tup,
-                is_single_full_tdev=is_single_full,
-                win_has_mh=bool(mh_w),
-                fallback_reason=fb_reason,
-                unambiguous_dels=tuple(losses),
-                non_preserved_ref_bp_ivs=tuple(losses),
-                matched_1to1_ranks=matched,
+            gap_edges_sc: list[_TransitionEdge] = []
+            prev_i = 0
+            cur_j = 0
+            for idx_k in kept:
+                if idx_k > prev_i:
+                    gap_edges_sc.append(
+                        _TransitionEdge(
+                            "DEL",
+                            prev_i,
+                            idx_k,
+                            cur_j,
+                            cur_j,
+                            (0, 0, 0, 0, 0, -1),
+                        )
+                    )
+                s_bp = _unit_bp_local((b_toks[idx_k],))  # type: ignore[arg-type]
+                gap_edges_sc.append(
+                    _TransitionEdge(
+                        "STEP_MATCH",
+                        idx_k,
+                        idx_k + 1,
+                        cur_j,
+                        cur_j + 1,
+                        (2 * s_bp, s_bp, 0, 0, 0, 0),
+                    )
+                )
+                prev_i = idx_k + 1
+                cur_j += 1
+            if prev_i < m_w:
+                gap_edges_sc.append(
+                    _TransitionEdge(
+                        "DEL",
+                        prev_i,
+                        m_w,
+                        cur_j,
+                        cur_j,
+                        (0, 0, 0, 0, 0, -1),
+                    )
+                )
+            return (
+                _SolvedContigWindow(
+                    anc_l=anc_l_w,
+                    anc_r=anc_r_w,
+                    member_tdev_indices=kept_tup,
+                    is_single_full_tdev=is_single_full,
+                    win_has_mh=bool(mh_w),
+                    fallback_reason=fb_reason,
+                    unambiguous_dels=tuple(losses),
+                    non_preserved_ref_bp_ivs=tuple(losses),
+                    matched_1to1_ranks=matched,
+                ),
+                (tuple(gap_edges_sc),),
             )
 
     # An exact whole-array transition attains the upper bounds on graph
@@ -4448,19 +4676,629 @@ def _solve_window_fallback_on_slices(
                 unit_bp = _unit_bp_local(unit)
                 is_sv = abs(kr - ka) * unit_bp >= config.min_sv_len
                 obs = WindowCNVObservation(r_lo_w, r_hi_w, unit, unit_bp, kr, ka, is_sv)
-                return _SolvedContigWindow(
+                p_u_len = len(unit)
+                r_sh_w = _find_rotation_shift(
+                    tuple(b_toks[:p_u_len]),  # type: ignore[arg-type]
+                    tuple(q_toks[:p_u_len]),  # type: ignore[arg-type]
+                )
+                tot_u_bp = (kr + ka) * unit_bp
+                m_u_bp = min(kr, ka) * unit_bp
+                cnv_edge_w = _TransitionEdge(
+                    kind="TANDEM_CNV",
+                    i1=0,
+                    i2=m_w,
+                    j1=0,
+                    j2=n_w,
+                    base_score=(tot_u_bp, m_u_bp, 0, 0, tot_u_bp, -1),
+                    unit_tokens=unit,
+                    unit_bp=unit_bp,
+                    k_ref=kr,
+                    k_alt=ka,
+                    rot_shift=max(0, r_sh_w),
+                    is_sv_cnv=is_sv,
+                )
+                return (
+                    _SolvedContigWindow(
+                        anc_l=anc_l_w,
+                        anc_r=anc_r_w,
+                        member_tdev_indices=kept_tup,
+                        is_single_full_tdev=is_single_full,
+                        win_has_mh=bool(mh_w),
+                        fallback_reason=fb_reason,
+                        unambiguous_cnvs=(obs,) if is_sv else (),
+                        subthreshold_cnvs=() if is_sv else (obs,),
+                        non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),)
+                        if is_sv and ka < kr
+                        else (),
+                    ),
+                    ((cnv_edge_w,),),
+                )
+
+    def _compute_b_lens_local() -> list[int]:
+        if isinstance(r_slice, LazyStepTuple) and graph._node_lens is not None:
+            rc_abs = np.abs(r_slice._codes)
+            if m_w == 0 or int(rc_abs.max()) < int(graph._node_lens.shape[0]):
+                return [int(x) for x in graph._node_lens[rc_abs].tolist()]
+        return [_step_bp_len(st, graph.nodes) for st in r_slice]
+
+    def _make_sub_scfg() -> ShadowSolverConfig:
+        if isinstance(config, ShadowSolverConfig):
+            return replace(config, verify_small_windows_with_oracle=False)
+        return ShadowSolverConfig(
+            min_sv_len=config.min_sv_len,
+            cluster_id=config.cluster_id,
+            cluster_win_id=config.cluster_win_id,
+            verify_small_windows_with_oracle=False,
+        )
+
+    def _score_compressed_path(path: Sequence[_TransitionEdge]) -> ScoreTuple:
+        acc = _ZERO_SCORE
+        mode = 0
+        for e in path:
+            if e.kind == "DEL":
+                step_sc = (0, 0, 0, 0, 0, -1) if mode == 0 else _ZERO_SCORE
+                mode = 1
+            elif e.kind == "INS":
+                step_sc = (0, 0, 0, 0, 0, -1) if mode != 2 else _ZERO_SCORE
+                mode = 2
+            else:
+                step_sc = e.base_score
+                mode = 0
+            acc = _add_score(acc, step_sc)
+        return acc
+
+    def _shift_compressed_path(
+        path: Sequence[_TransitionEdge], di: int, dj: int
+    ) -> tuple[_TransitionEdge, ...]:
+        if di == 0 and dj == 0:
+            return tuple(path)
+        return tuple(
+            replace(e, i1=e.i1 + di, i2=e.i2 + di, j1=e.j1 + dj, j2=e.j2 + dj)
+            for e in path
+        )
+
+    def _try_exact_zero_gap_pinned_path(
+        sub_r: Sequence[Step],
+        sub_b: Sequence[Step],
+        sub_b_toks: Sequence[tuple[str, str] | None],
+        sub_q_toks: Sequence[tuple[str, str] | None],
+        sub_b_lens: Sequence[int],
+        sub_ref_cum: Sequence[int],
+    ) -> tuple[_TransitionEdge, ...] | None:
+        """
+        Exact polynomial-time solver when unique 1-to-1 anchor tokens partition
+        `(sub_r, sub_b)` into zero-gap pieces, each either empty, token-identical
+        (`STEP_MATCH`), or a single canonical tandem CNV (`TANDEM_CNV`).
+        """
+        sm = len(sub_b_toks)
+        sn = len(sub_q_toks)
+        if sm == 0 or sn == 0:
+            return None
+        if None in sub_b_toks or None in sub_q_toks or any(ln <= 0 for ln in sub_b_lens):
+            return None
+
+        b_cnt: dict[str, int] = {}
+        for tk in sub_b_toks:
+            assert tk is not None
+            b_cnt[tk[0]] = b_cnt.get(tk[0], 0) + 1
+        q_cnt: dict[str, int] = {}
+        q_pos: dict[str, int] = {}
+        for jj, tk in enumerate(sub_q_toks):
+            assert tk is not None
+            q_cnt[tk[0]] = q_cnt.get(tk[0], 0) + 1
+            q_pos[tk[0]] = jj
+
+        anchors: list[tuple[int, int]] = []
+        last_q = -1
+        for ii, tk in enumerate(sub_b_toks):
+            assert tk is not None
+            nid = tk[0]
+            if b_cnt.get(nid) == 1 and q_cnt.get(nid) == 1:
+                jj = q_pos[nid]
+                if tk == sub_q_toks[jj]:
+                    if jj <= last_q:
+                        return None
+                    anchors.append((ii, jj))
+                    last_q = jj
+        if not anchors:
+            return None
+
+        edges_out: list[_TransitionEdge] = []
+
+        def _append_step_edge(bi: int, be: int, qi: int, qe: int) -> None:
+            bp_s = sub_ref_cum[be] - sub_ref_cum[bi]
+            if (
+                edges_out
+                and edges_out[-1].kind == "STEP_MATCH"
+                and edges_out[-1].i2 == bi
+                and edges_out[-1].j2 == qi
+            ):
+                prev = edges_out[-1]
+                nbp = prev.base_score[1] + bp_s
+                edges_out[-1] = _TransitionEdge(
+                    "STEP_MATCH",
+                    prev.i1,
+                    be,
+                    prev.j1,
+                    qe,
+                    (2 * nbp, nbp, 0, 0, 0, 0),
+                )
+            else:
+                edges_out.append(
+                    _TransitionEdge(
+                        "STEP_MATCH",
+                        bi,
+                        be,
+                        qi,
+                        qe,
+                        (2 * bp_s, bp_s, 0, 0, 0, 0),
+                    )
+                )
+
+        def _emit_piece(bi: int, be: int, qi: int, qe: int) -> bool:
+            lm = be - bi
+            ln = qe - qi
+            if lm == 0 and ln == 0:
+                return True
+            if lm == 0 or ln == 0:
+                return False
+            if lm == ln and sub_b_toks[bi:be] == sub_q_toks[qi:qe]:
+                _append_step_edge(bi, be, qi, qe)
+                return True
+            if lm == ln:
+                return False
+            pb = _extract_primitive_period(sub_r[bi:be])
+            pq = _extract_primitive_period(sub_b[qi:qe])
+            if not pb or not pq or pb[0] != pq[0]:
+                return False
+            can_u_p, k_r = pb
+            k_a = pq[1]
+            if k_r == k_a or max(k_r, k_a) < 2:
+                return False
+            p_len = len(can_u_p)
+            raw_b_u = tuple(sub_b_toks[bi : bi + p_len])
+            raw_q_u = tuple(sub_q_toks[qi : qi + p_len])
+            if min(k_r, k_a) == 1 and raw_b_u != raw_q_u:
+                return False
+            r_sh_p = _find_rotation_shift(raw_b_u, raw_q_u)  # type: ignore[arg-type]
+            if r_sh_p < 0:
+                return False
+            if not _is_maximal_and_unorphaned_tandem_pair(
+                sub_r, sub_b, bi, be, raw_b_u, qi, qe, raw_q_u  # type: ignore[arg-type]
+            ):
+                return False
+            u_bp_p = (sub_ref_cum[be] - sub_ref_cum[bi]) // k_r
+            if u_bp_p <= 0:
+                return False
+            tot_p = (k_r + k_a) * u_bp_p
+            edges_out.append(
+                _TransitionEdge(
+                    kind="TANDEM_CNV",
+                    i1=bi,
+                    i2=be,
+                    j1=qi,
+                    j2=qe,
+                    base_score=(tot_p, min(k_r, k_a) * u_bp_p, 0, 0, tot_p, -1),
+                    unit_tokens=can_u_p,
+                    unit_bp=u_bp_p,
+                    k_ref=k_r,
+                    k_alt=k_a,
+                    rot_shift=r_sh_p,
+                    is_sv_cnv=abs(k_a - k_r) * u_bp_p >= config.min_sv_len,
+                )
+            )
+            return True
+
+        cur_bi = 0
+        cur_qi = 0
+        for anc_i, anc_j in anchors:
+            if not _emit_piece(cur_bi, anc_i, cur_qi, anc_j):
+                return None
+            _append_step_edge(anc_i, anc_i + 1, anc_j, anc_j + 1)
+            cur_bi = anc_i + 1
+            cur_qi = anc_j + 1
+        if not _emit_piece(cur_bi, sm, cur_qi, sn):
+            return None
+        return tuple(edges_out)
+
+    # Full-window exact zero-gap pinned-spacer fast path
+    if _allow_mandatory_split and m_w > 0 and n_w > 0:
+        b_lens_z0 = _compute_b_lens_local()
+        ref_cum_z0 = [0] * (m_w + 1)
+        for idx_z0, ln_z0 in enumerate(b_lens_z0):
+            ref_cum_z0[idx_z0 + 1] = ref_cum_z0[idx_z0] + ln_z0
+        pinned_full = _try_exact_zero_gap_pinned_path(
+            r_slice, b_slice, b_toks, q_toks, b_lens_z0, ref_cum_z0
+        )
+        if pinned_full is not None:
+            sc_z0 = _score_compressed_path(pinned_full)
+            prob_z0 = WindowProblem(
+                ref_steps=tuple(r_slice),
+                branch_steps=tuple(b_slice),
+                nodes=graph.nodes,
+                ref_rank_offset=r_lo_w,
+                ref_bp_offset=ref_s_w,
+            )
+            agg_z0 = _aggregate_compressed_path_projections(
+                prob=prob_z0,
+                opt_score=sc_z0,
+                opt_paths=(pinned_full,),
+                ref_cum=ref_cum_z0,
+                cfg=_make_sub_scfg(),
+            )
+            return (
+                _SolvedContigWindow(
                     anc_l=anc_l_w,
                     anc_r=anc_r_w,
                     member_tdev_indices=kept_tup,
                     is_single_full_tdev=is_single_full,
                     win_has_mh=bool(mh_w),
                     fallback_reason=fb_reason,
-                    unambiguous_cnvs=(obs,) if is_sv else (),
-                    subthreshold_cnvs=() if is_sv else (obs,),
-                    non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),)
-                    if is_sv and ka < kr
-                    else (),
+                    unambiguous_cnvs=agg_z0.unambiguous_cnvs,
+                    subthreshold_cnvs=agg_z0.subthreshold_cnvs,
+                    ambiguous_cnv_loci=agg_z0.ambiguous_cnv_loci,
+                    unambiguous_dels=agg_z0.unambiguous_dels,
+                    has_del_ambiguity=agg_z0.has_del_ambiguity,
+                    equal_copy_spans=agg_z0.equal_copy_spans,
+                    non_preserved_ref_bp_ivs=agg_z0.non_preserved_ref_bp_ivs,
+                    matched_1to1_ranks=agg_z0.matched_1to1_ranks,
+                    internal_ins_ranks=agg_z0.internal_ins_ranks,
+                    unmatched_ins_node_ids=agg_z0.unmatched_ins_node_ids,
+                ),
+                (pinned_full,),
+            )
+
+    # Phase 1: Provably mandatory disjoint-ID identical segment decomposition
+    if _allow_mandatory_split and m_w > 0 and n_w > 0:
+        b_lens_p1 = _compute_b_lens_local()
+        m_segs = _find_mandatory_disjoint_segments(
+            r_slice, b_slice, b_toks, q_toks, b_lens_p1
+        )
+        if m_segs:
+            full_ref_cum_p1 = [0] * (m_w + 1)
+            for idx_b, ln_b in enumerate(b_lens_p1):
+                full_ref_cum_p1[idx_b + 1] = full_ref_cum_p1[idx_b] + ln_b
+            full_min_hom_bp_p1 = min(19, full_ref_cum_p1[m_w])
+            sub_scfg = _make_sub_scfg()
+            full_prob = WindowProblem(
+                ref_steps=tuple(r_slice),
+                branch_steps=tuple(b_slice),
+                nodes=graph.nodes,
+                ref_rank_offset=r_lo_w,
+                ref_bp_offset=ref_s_w,
+            )
+            if len(m_segs) == 1 and m_segs[0] == (0, m_w, 0, n_w):
+                tot_seg_bp = full_ref_cum_p1[m_w]
+                only_path = (
+                    (
+                        _TransitionEdge(
+                            "STEP_MATCH",
+                            0,
+                            m_w,
+                            0,
+                            n_w,
+                            (2 * tot_seg_bp, tot_seg_bp, 0, 0, 0, 0),
+                        ),
+                    ),
                 )
+                agg = _aggregate_compressed_path_projections(
+                    prob=full_prob,
+                    opt_score=(2 * tot_seg_bp, tot_seg_bp, 0, 0, 0, 0),
+                    opt_paths=only_path,
+                    ref_cum=full_ref_cum_p1,
+                    cfg=sub_scfg,
+                )
+                return (
+                    _SolvedContigWindow(
+                        anc_l=anc_l_w,
+                        anc_r=anc_r_w,
+                        member_tdev_indices=kept_tup,
+                        is_single_full_tdev=is_single_full,
+                        win_has_mh=bool(mh_w),
+                        fallback_reason=fb_reason,
+                        unambiguous_cnvs=agg.unambiguous_cnvs,
+                        subthreshold_cnvs=agg.subthreshold_cnvs,
+                        ambiguous_cnv_loci=agg.ambiguous_cnv_loci,
+                        unambiguous_dels=agg.unambiguous_dels,
+                        has_del_ambiguity=agg.has_del_ambiguity,
+                        equal_copy_spans=agg.equal_copy_spans,
+                        non_preserved_ref_bp_ivs=agg.non_preserved_ref_bp_ivs,
+                        matched_1to1_ranks=agg.matched_1to1_ranks,
+                        internal_ins_ranks=agg.internal_ins_ranks,
+                        unmatched_ins_node_ids=agg.unmatched_ins_node_ids,
+                    ),
+                    only_path,
+                )
+
+            # Build alternating sequence of subproblems and mandatory segments
+            piece_options: list[tuple[tuple[_TransitionEdge, ...], ...]] = []
+            piece_wins: list[_SolvedContigWindow] = []
+            all_pieces_complete = True
+            prod_paths = 1
+            max_stitch_paths = 64
+
+            def _solve_subproblem_interval(
+                sb_lo: int, sb_hi: int, sq_lo: int, sq_hi: int
+            ) -> None:
+                nonlocal all_pieces_complete, prod_paths
+                sm = sb_hi - sb_lo
+                sn = sq_hi - sq_lo
+                if sm == 0 and sn == 0:
+                    return
+                if sm > 0 and sn == 0:
+                    ep = (
+                        _TransitionEdge(
+                            "DEL", sb_lo, sb_hi, sq_lo, sq_lo, (0, 0, 0, 0, 0, -1)
+                        ),
+                    )
+                    piece_options.append((ep,))
+                    return
+                if sm == 0 and sn > 0:
+                    ep = (
+                        _TransitionEdge(
+                            "INS", sb_lo, sb_lo, sq_lo, sq_hi, (0, 0, 0, 0, 0, -1)
+                        ),
+                    )
+                    piece_options.append((ep,))
+                    piece_wins.append(
+                        _SolvedContigWindow(
+                            anc_l=anc_l_w + sb_lo,
+                            anc_r=r_lo_w + sb_hi,
+                            member_tdev_indices=kept_tup,
+                            is_single_full_tdev=is_single_full,
+                            win_has_mh=bool(mh_w),
+                            fallback_reason=fb_reason,
+                            internal_ins_ranks=(r_lo_w + sb_lo,),
+                            unmatched_ins_node_ids=tuple(
+                                sorted(
+                                    _slice_nids_str(b_slice[sq_lo:sq_hi])
+                                )
+                            ),
+                        )
+                    )
+                    return
+
+                sub_prob = WindowProblem(
+                    ref_steps=full_prob.ref_steps[sb_lo:sb_hi],
+                    branch_steps=full_prob.branch_steps[sq_lo:sq_hi],
+                    nodes=graph.nodes,
+                    ref_rank_offset=r_lo_w + sb_lo,
+                    ref_bp_offset=ref_s_w + full_ref_cum_p1[sb_lo],
+                )
+                sub_paths_out: tuple[tuple[_TransitionEdge, ...], ...] | None = None
+                sub_ref_cum_p = [
+                    v - full_ref_cum_p1[sb_lo]
+                    for v in full_ref_cum_p1[sb_lo : sb_hi + 1]
+                ]
+                sub_pinned = _try_exact_zero_gap_pinned_path(
+                    r_slice[sb_lo:sb_hi],
+                    b_slice[sq_lo:sq_hi],
+                    b_toks[sb_lo:sb_hi],
+                    q_toks[sq_lo:sq_hi],
+                    b_lens_p1[sb_lo:sb_hi],
+                    sub_ref_cum_p,
+                )
+                if sub_pinned is not None:
+                    sub_res_p = _aggregate_compressed_path_projections(
+                        prob=sub_prob,
+                        opt_score=_score_compressed_path(sub_pinned),
+                        opt_paths=(sub_pinned,),
+                        ref_cum=sub_ref_cum_p,
+                        cfg=sub_scfg,
+                    )
+                    sub_paths_out = (_shift_compressed_path(sub_pinned, sb_lo, sq_lo),)
+                    piece_wins.append(
+                        _SolvedContigWindow(
+                            anc_l=anc_l_w + sb_lo,
+                            anc_r=r_lo_w + sb_hi,
+                            member_tdev_indices=kept_tup,
+                            is_single_full_tdev=is_single_full,
+                            win_has_mh=bool(mh_w),
+                            fallback_reason=None,
+                            unambiguous_cnvs=sub_res_p.unambiguous_cnvs,
+                            subthreshold_cnvs=sub_res_p.subthreshold_cnvs,
+                            ambiguous_cnv_loci=sub_res_p.ambiguous_cnv_loci,
+                            unambiguous_dels=sub_res_p.unambiguous_dels,
+                            has_del_ambiguity=sub_res_p.has_del_ambiguity,
+                            equal_copy_spans=sub_res_p.equal_copy_spans,
+                            non_preserved_ref_bp_ivs=sub_res_p.non_preserved_ref_bp_ivs,
+                            matched_1to1_ranks=sub_res_p.matched_1to1_ranks,
+                            internal_ins_ranks=sub_res_p.internal_ins_ranks,
+                            unmatched_ins_node_ids=sub_res_p.unmatched_ins_node_ids,
+                        )
+                    )
+                elif (
+                    sm <= sub_scfg.dag_max_steps_per_side
+                    and sn <= sub_scfg.dag_max_steps_per_side
+                    and (sm + 1) * (sn + 1) <= sub_scfg.dag_max_state_cells
+                ):
+                    sub_res, sub_paths_raw = _solve_window_dag_raw(
+                        sub_prob, sub_scfg, min_hom_bp_override=full_min_hom_bp_p1
+                    )
+                    if sub_res.fallback_reason is None and sub_paths_raw is not None:
+                        sub_paths_out = tuple(
+                            _shift_compressed_path(p, sb_lo, sq_lo)
+                            for p in sub_paths_raw
+                        )
+                        piece_wins.append(
+                            _SolvedContigWindow(
+                                anc_l=anc_l_w + sb_lo,
+                                anc_r=r_lo_w + sb_hi,
+                                member_tdev_indices=kept_tup,
+                                is_single_full_tdev=is_single_full,
+                                win_has_mh=bool(mh_w),
+                                fallback_reason=None,
+                                unambiguous_cnvs=sub_res.unambiguous_cnvs,
+                                subthreshold_cnvs=sub_res.subthreshold_cnvs,
+                                ambiguous_cnv_loci=sub_res.ambiguous_cnv_loci,
+                                unambiguous_dels=sub_res.unambiguous_dels,
+                                has_del_ambiguity=sub_res.has_del_ambiguity,
+                                equal_copy_spans=sub_res.equal_copy_spans,
+                                non_preserved_ref_bp_ivs=sub_res.non_preserved_ref_bp_ivs,
+                                matched_1to1_ranks=sub_res.matched_1to1_ranks,
+                                internal_ins_ranks=sub_res.internal_ins_ranks,
+                                unmatched_ins_node_ids=sub_res.unmatched_ins_node_ids,
+                            )
+                        )
+                    else:
+                        sub_win_fb, sub_fb_paths = _solve_window_fallback_core(
+                            r_slice=r_slice[sb_lo:sb_hi],
+                            b_slice=b_slice[sq_lo:sq_hi],
+                            anc_l_w=anc_l_w + sb_lo,
+                            anc_r_w=r_lo_w + sb_hi,
+                            kept_tup=kept_tup,
+                            is_single_full=is_single_full,
+                            mh_w=mh_w,
+                            fb_reason=sub_res.fallback_reason or fb_reason,
+                            graph=graph,
+                            config=config,
+                            _allow_mandatory_split=False,
+                            _min_hom_bp_override=full_min_hom_bp_p1,
+                        )
+                        piece_wins.append(sub_win_fb)
+                        if sub_fb_paths is not None:
+                            sub_paths_out = tuple(
+                                _shift_compressed_path(p, sb_lo, sq_lo)
+                                for p in sub_fb_paths
+                            )
+                else:
+                    sub_win_fb, sub_fb_paths = _solve_window_fallback_core(
+                        r_slice=r_slice[sb_lo:sb_hi],
+                        b_slice=b_slice[sq_lo:sq_hi],
+                        anc_l_w=anc_l_w + sb_lo,
+                        anc_r_w=r_lo_w + sb_hi,
+                        kept_tup=kept_tup,
+                        is_single_full=is_single_full,
+                        mh_w=mh_w,
+                        fb_reason=fb_reason,
+                        graph=graph,
+                        config=config,
+                        _allow_mandatory_split=False,
+                        _min_hom_bp_override=full_min_hom_bp_p1,
+                    )
+                    piece_wins.append(sub_win_fb)
+                    if sub_fb_paths is not None:
+                        sub_paths_out = tuple(
+                            _shift_compressed_path(p, sb_lo, sq_lo)
+                            for p in sub_fb_paths
+                        )
+
+                if sub_paths_out is None:
+                    all_pieces_complete = False
+                else:
+                    prod_paths = min(
+                        max_stitch_paths + 1, prod_paths * len(sub_paths_out)
+                    )
+                    piece_options.append(sub_paths_out)
+
+            cur_b_p1 = 0
+            cur_q_p1 = 0
+            for seg_bs, seg_be, seg_qs, seg_qe in m_segs:
+                _solve_subproblem_interval(cur_b_p1, seg_bs, cur_q_p1, seg_qs)
+                seg_bp = full_ref_cum_p1[seg_be] - full_ref_cum_p1[seg_bs]
+                seg_edge = _TransitionEdge(
+                    "STEP_MATCH",
+                    seg_bs,
+                    seg_be,
+                    seg_qs,
+                    seg_qe,
+                    (2 * seg_bp, seg_bp, 0, 0, 0, 0),
+                )
+                piece_options.append(((seg_edge,),))
+                cur_b_p1, cur_q_p1 = seg_be, seg_qe
+            _solve_subproblem_interval(cur_b_p1, m_w, cur_q_p1, n_w)
+
+            if all_pieces_complete and prod_paths <= max_stitch_paths:
+                stitched_paths = [
+                    tuple(itertools.chain.from_iterable(parts))
+                    for parts in itertools.product(*piece_options)
+                ]
+                opt_score_stitched = _score_compressed_path(stitched_paths[0])
+                agg = _aggregate_compressed_path_projections(
+                    prob=full_prob,
+                    opt_score=opt_score_stitched,
+                    opt_paths=stitched_paths,
+                    ref_cum=full_ref_cum_p1,
+                    cfg=sub_scfg,
+                )
+                return (
+                    _SolvedContigWindow(
+                        anc_l=anc_l_w,
+                        anc_r=anc_r_w,
+                        member_tdev_indices=kept_tup,
+                        is_single_full_tdev=is_single_full,
+                        win_has_mh=bool(mh_w),
+                        fallback_reason=fb_reason,
+                        unambiguous_cnvs=agg.unambiguous_cnvs,
+                        subthreshold_cnvs=agg.subthreshold_cnvs,
+                        ambiguous_cnv_loci=agg.ambiguous_cnv_loci,
+                        unambiguous_dels=agg.unambiguous_dels,
+                        has_del_ambiguity=agg.has_del_ambiguity,
+                        equal_copy_spans=agg.equal_copy_spans,
+                        non_preserved_ref_bp_ivs=agg.non_preserved_ref_bp_ivs,
+                        matched_1to1_ranks=agg.matched_1to1_ranks,
+                        internal_ins_ranks=agg.internal_ins_ranks,
+                        unmatched_ins_node_ids=agg.unmatched_ins_node_ids,
+                    ),
+                    tuple(stitched_paths),
+                )
+
+            # Incomplete / >64 path stitching: keep independent proven CNVs, matched
+            # ranks, and suspend whole-window DEL consensus.
+            unamb_cnvs_p1: list[WindowCNVObservation] = []
+            sub_cnvs_p1: list[WindowCNVObservation] = []
+            ambig_loci_p1: set[CNVLocusKey] = set()
+            matched_ranks_p1: set[int] = set()
+            eq_spans_p1: set[tuple[int, int, tuple[tuple[str, str], ...], int]] = set()
+            ins_ranks_p1: set[int] = set()
+            unm_nids_p1: set[str] = set()
+            for pw in piece_wins:
+                unamb_cnvs_p1.extend(pw.unambiguous_cnvs)
+                sub_cnvs_p1.extend(pw.subthreshold_cnvs)
+                ambig_loci_p1.update(pw.ambiguous_cnv_loci)
+                matched_ranks_p1.update(pw.matched_1to1_ranks)
+                eq_spans_p1.update(pw.equal_copy_spans)
+                ins_ranks_p1.update(pw.internal_ins_ranks)
+                unm_nids_p1.update(pw.unmatched_ins_node_ids)
+            for seg_bs, seg_be, _, _ in m_segs:
+                matched_ranks_p1.update(range(r_lo_w + seg_bs, r_lo_w + seg_be))
+                seg_len = seg_be - seg_bs
+                seg_toks = tuple(
+                    b_toks[ii] for ii in range(seg_bs, seg_be) if b_toks[ii] is not None
+                )
+                if len(seg_toks) == seg_len:
+                    for st_r, en_r, p_r in primitive_runs(seg_toks):
+                        if (en_r - st_r) % p_r == 0:
+                            u_can = canonical_rotation(seg_toks[st_r : st_r + p_r])
+                            eq_spans_p1.add(
+                                (r_lo_w + seg_bs + st_r, r_lo_w + seg_bs + en_r, u_can, (en_r - st_r) // p_r)
+                            )
+            if unm_nids_p1 and eq_spans_p1:
+                eq_spans_p1 = {
+                    es for es in eq_spans_p1
+                    if all(nid not in unm_nids_p1 for nid, _ in es[2])
+                }
+            return (
+                _SolvedContigWindow(
+                    anc_l=anc_l_w,
+                    anc_r=anc_r_w,
+                    member_tdev_indices=kept_tup,
+                    is_single_full_tdev=is_single_full,
+                    win_has_mh=bool(mh_w),
+                    fallback_reason=fb_reason,
+                    unambiguous_cnvs=tuple(sorted(unamb_cnvs_p1, key=lambda o: (o.r_lo, o.r_hi, o.unit_tokens))),
+                    subthreshold_cnvs=tuple(sorted(sub_cnvs_p1, key=lambda o: (o.r_lo, o.r_hi, o.unit_tokens))),
+                    ambiguous_cnv_loci=tuple(sorted(ambig_loci_p1)),
+                    unambiguous_dels=(),
+                    has_del_ambiguity=True,
+                    equal_copy_spans=tuple(sorted(eq_spans_p1)),
+                    non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),),
+                    matched_1to1_ranks=tuple(sorted(matched_ranks_p1)),
+                    internal_ins_ranks=tuple(sorted(ins_ranks_p1)),
+                    unmatched_ins_node_ids=tuple(sorted(unm_nids_p1)),
+                ),
+                None,
+            )
 
     # Lyndon roots give base-maximal runs. For a whole-unit maximal
     # interval, each possible start is in the first period of such a run.
@@ -4489,16 +5327,19 @@ def _solve_window_fallback_on_slices(
         p * min(p, end - start - 2 * p + 1)
         for start, end, p in itertools.chain(b_runs, q_runs)
     ) > max(262_144, 8 * (m_w + n_w)):
-        return _SolvedContigWindow(
-            anc_l=anc_l_w,
-            anc_r=anc_r_w,
-            member_tdev_indices=kept_tup,
-            is_single_full_tdev=is_single_full,
-            win_has_mh=bool(mh_w),
-            fallback_reason=f"{fb_reason}:phase_index_limit",
-            has_del_ambiguity=True,
-            non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),),
-            unmatched_ins_node_ids=tuple(sorted(_slice_nids_str(b_slice))),
+        return (
+            _SolvedContigWindow(
+                anc_l=anc_l_w,
+                anc_r=anc_r_w,
+                member_tdev_indices=kept_tup,
+                is_single_full_tdev=is_single_full,
+                win_has_mh=bool(mh_w),
+                fallback_reason=f"{fb_reason}:phase_index_limit",
+                has_del_ambiguity=True,
+                non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),),
+                unmatched_ins_node_ids=tuple(sorted(_slice_nids_str(b_slice))),
+            ),
+            None,
         )
 
     Unit = tuple[tuple[str, str], ...]
@@ -4636,8 +5477,17 @@ def _solve_window_fallback_on_slices(
     # contiguous sums for internal loci and shifts for the net copy difference;
     # the latter lets competing placements of an expansion/contraction tie.
     max_unit_pairs = 4096
+    max_macro_edges_gen = 512
     generation_budget = 65_536
     split_generation_unknown: set[tuple[tuple[str, str], ...]] = set()
+    deferred_split_units: list[
+        tuple[
+            Unit,
+            set[str],
+            tuple[tuple[int, int, int, Unit], ...],
+            tuple[tuple[int, int, int, Unit], ...],
+        ]
+    ] = []
 
     def _disjoint_groups(
         groups: Sequence[_PhysicalRunGroup],
@@ -4670,6 +5520,7 @@ def _solve_window_fallback_on_slices(
     q_occs_by_can: dict[
         Unit, list[tuple[int, int, int, Unit]]
     ] = {}
+    b_split_by_can: dict[Unit, set[tuple[int, int, Unit]]] = {}
     for can_u, b_groups in b_groups_by_can.items():
         b_sorted = sorted(b_groups, key=lambda g: (g.span_start, g.span_end))
         q_groups = q_groups_by_can.get(can_u)
@@ -4733,119 +5584,237 @@ def _solve_window_fallback_on_slices(
                         g.phases = [ph for ph in g.phases if ph[0] == g.span_start]
 
         b_list = [ph for grp in b_sorted for ph in grp.phases]
+        b_seen_occ: set[tuple[int, int, Unit]] = {
+            (s_i, e_i, raw_b_u) for s_i, e_i, _, raw_b_u in b_list
+        }
         b_occs_by_can[can_u] = b_list
         q_list = [ph for grp in q_sorted for ph in grp.phases]
         q_occs_by_can[can_u] = q_list
 
         b_disjoint = _disjoint_groups(b_sorted)
         b_loci = len(b_disjoint)
-        if b_loci < 2:
-            continue
-        if len(b_list) ** 2 * len(q_list) > max_unit_pairs:
-            split_generation_unknown.add(can_u)
-            continue
-
-        is_clean_2to1 = False
-        if (
-            len(b_sorted) == 2
-            and len(q_sorted) == 1
-            and b_sorted[0].span_end <= b_sorted[1].span_start
-            and (b_sorted[0].span_end - b_sorted[0].span_start) % p_l == 0
-            and (b_sorted[1].span_end - b_sorted[1].span_start) % p_l == 0
-            and (q_sorted[0].span_end - q_sorted[0].span_start) % p_l == 0
-        ):
-            bg0, bg1 = b_sorted
-            qg0 = q_sorted[0]
-            if all_aligned_single_phase or (
-                not _slice_has_unit_nid_outside(
-                    r_slice,
-                    b_toks,
-                    unit_nids,
-                    ((bg0.span_start, bg0.span_end), (bg1.span_start, bg1.span_end)),
-                )
-                and not _slice_has_unit_nid_outside(
-                    b_slice,
-                    q_toks,
-                    unit_nids,
-                    ((qg0.span_start, qg0.span_end),),
-                )
-            ):
-                is_clean_2to1 = True
-
         q_disjoint = _disjoint_groups(q_sorted)
         q_loci = len(q_disjoint)
-        allow_internal = False if is_clean_2to1 else (b_loci - q_loci >= 2)
+        has_extra_b_unit = _slice_has_unit_nid_outside(
+            r_slice,
+            b_toks,
+            unit_nids,
+            [(g.span_start, g.span_end) for g in b_disjoint],
+        )
+        has_extra_q_unit = _slice_has_unit_nid_outside(
+            b_slice,
+            q_toks,
+            unit_nids,
+            [(g.span_start, g.span_end) for g in q_disjoint],
+        )
 
-        if is_clean_2to1:
-            a_counts = {ph[2] for ph in b_sorted[0].phases}
-            b_counts = {ph[2] for ph in b_sorted[1].phases}
-        else:
-            counts = [max(ph[2] for ph in grp.phases) for grp in b_disjoint]
-            min_counts = [min(ph[2] for ph in grp.phases) for grp in b_disjoint]
-            total_max = sum(counts)
-            total_min = sum(min_counts)
-            total_q = sum(max(ph[2] for ph in grp.phases) for grp in q_disjoint)
-
+        # 1. Split query runs at reference-supported boundaries when multiple
+        #    reference loci (or extra out-of-run unit steps) compete for Q.
         extra_q: list[tuple[int, int, int, Unit]] = []
-        for s_j, e_j, k_j, raw_q_u in q_list:
-            if k_j < 2:
-                continue
-            if is_clean_2to1:
-                # For clean disjoint 2->1 splits (`x` left, `k_j - x` right), every
-                # score term and CNV/threshold boundary is piecewise linear between
-                # `{0, 1, 2, a_cnts, k_j - b_cnts, k_j - 2, k_j - 1, k_j}` and +-1
-                # neighbors; internal segments are impossible because no non-unit
-                # separator exists inside the single query run.
-                pivots = (
-                    {0, 1, 2, k_j - 2, k_j - 1, k_j}
-                    | a_counts
-                    | {k_j - bc for bc in b_counts}
-                )
-                boundaries = {0, k_j}
-                for pivot in pivots:
-                    boundaries.update(
-                        x for x in (pivot - 1, pivot, pivot + 1) if 0 < x < k_j
-                    )
+        q_split_over_budget = False
+        if b_loci >= 2 or (b_loci >= 1 and has_extra_b_unit):
+            if len(b_list) ** 2 * len(q_list) > max_unit_pairs:
+                q_split_over_budget = True
             else:
-                q_other = max(0, total_q - k_j)
-                lo_shift = min(0, k_j - total_max) - q_other
-                hi_shift = max(0, k_j + q_other - total_min)
-                if k_j <= 2 * len(counts) + 2:
-                    boundaries = set(range(k_j + 1))
-                elif (hi_shift - lo_shift + 1) * len(counts) ** 2 > max_unit_pairs:
-                    split_generation_unknown.add(can_u)
-                    break
+                is_clean_2to1 = False
+                if (
+                    b_loci == 2
+                    and len(b_sorted) == 2
+                    and len(q_sorted) == 1
+                    and b_sorted[0].span_end <= b_sorted[1].span_start
+                    and (b_sorted[0].span_end - b_sorted[0].span_start) % p_l == 0
+                    and (b_sorted[1].span_end - b_sorted[1].span_start) % p_l == 0
+                    and (q_sorted[0].span_end - q_sorted[0].span_start) % p_l == 0
+                ):
+                    bg0, bg1 = b_sorted
+                    qg0 = q_sorted[0]
+                    if all_aligned_single_phase or (
+                        not _slice_has_unit_nid_outside(
+                            r_slice,
+                            b_toks,
+                            unit_nids,
+                            ((bg0.span_start, bg0.span_end), (bg1.span_start, bg1.span_end)),
+                        )
+                        and not _slice_has_unit_nid_outside(
+                            b_slice,
+                            q_toks,
+                            unit_nids,
+                            ((qg0.span_start, qg0.span_end),),
+                        )
+                    ):
+                        is_clean_2to1 = True
+
+                allow_internal_q = (
+                    False
+                    if is_clean_2to1
+                    else (
+                        b_loci >= 3
+                        or (b_loci >= 2 and (q_loci >= 2 or has_extra_b_unit))
+                    )
+                )
+                if is_clean_2to1:
+                    a_counts = {ph[2] for ph in b_sorted[0].phases}
+                    b_counts = {ph[2] for ph in b_sorted[1].phases}
                 else:
-                    boundaries = {0, 1, k_j - 1, k_j}
-                    for a in range(len(counts)):
-                        subtotal = 0
-                        for count in counts[a:]:
-                            subtotal += count
-                            for shift in range(lo_shift, hi_shift + 1):
-                                value = subtotal + shift
-                                if 0 < value < k_j:
-                                    boundaries.update((value, k_j - value))
-            points = sorted(boundaries)
-            n_points = len(points)
-            pairs = (
-                n_points * (n_points - 1) // 2 - 1
-                if allow_internal
-                else 2 * (n_points - 2)
-            )
-            if (pairs + len(extra_q) + len(q_list)) * len(b_list) > max_unit_pairs:
-                split_generation_unknown.add(can_u)
-                break
-            for idx, left in enumerate(points[:-1]):
-                ends = points[idx + 1 :] if allow_internal or left == 0 else (k_j,)
-                for right in ends:
-                    if left == 0 and right == k_j:
+                    counts = [max(ph[2] for ph in grp.phases) for grp in b_disjoint]
+                    min_counts = [min(ph[2] for ph in grp.phases) for grp in b_disjoint]
+                    total_max = sum(counts)
+                    total_min = sum(min_counts)
+                    total_q = sum(max(ph[2] for ph in grp.phases) for grp in q_disjoint)
+
+                for s_j, e_j, k_j, raw_q_u in q_list:
+                    if k_j < 2:
                         continue
-                    qs, qe = s_j + left * p_l, s_j + right * p_l
-                    if (qs, qe, raw_q_u) not in q_seen_occ:
-                        q_seen_occ.add((qs, qe, raw_q_u))
-                        extra_q.append((qs, qe, right - left, raw_q_u))
-        if can_u not in split_generation_unknown:
-            q_list.extend(extra_q)
+                    if b_loci < 2:
+                        boundaries = {0, 1, k_j - 1, k_j}
+                        allow_int_here = False
+                    elif is_clean_2to1:
+                        # For clean disjoint 2->1 splits (`x` left, `k_j - x` right), every
+                        # score term and CNV/threshold boundary is piecewise linear between
+                        # `{0, 1, 2, a_cnts, k_j - b_cnts, k_j - 2, k_j - 1, k_j}` and +-1
+                        # neighbors; internal segments are impossible because no non-unit
+                        # separator exists inside the single query run.
+                        pivots = (
+                            {0, 1, 2, k_j - 2, k_j - 1, k_j}
+                            | a_counts
+                            | {k_j - bc for bc in b_counts}
+                        )
+                        boundaries = {0, k_j}
+                        for pivot in pivots:
+                            boundaries.update(
+                                x for x in (pivot - 1, pivot, pivot + 1) if 0 < x < k_j
+                            )
+                        allow_int_here = False
+                    else:
+                        allow_int_here = allow_internal_q
+                        q_other = max(0, total_q - k_j)
+                        lo_shift = min(0, k_j - total_max) - q_other
+                        hi_shift = max(0, k_j + q_other - total_min)
+                        if k_j <= 2 * len(counts) + 2:
+                            boundaries = set(range(k_j + 1))
+                        elif (hi_shift - lo_shift + 1) * len(counts) ** 2 > max_unit_pairs:
+                            q_split_over_budget = True
+                            break
+                        else:
+                            boundaries = {0, 1, k_j - 1, k_j}
+                            for a in range(len(counts)):
+                                subtotal = 0
+                                for count in counts[a:]:
+                                    subtotal += count
+                                    for shift in range(lo_shift, hi_shift + 1):
+                                        value = subtotal + shift
+                                        if 0 < value < k_j:
+                                            boundaries.update((value, k_j - value))
+                    points = sorted(boundaries)
+                    n_points = len(points)
+                    pairs = (
+                        n_points * (n_points - 1) // 2 - 1
+                        if allow_int_here
+                        else 2 * (n_points - 2)
+                    )
+                    if (pairs + len(extra_q) + len(q_list)) * len(b_list) > max_unit_pairs:
+                        q_split_over_budget = True
+                        break
+                    for idx, left in enumerate(points[:-1]):
+                        ends = points[idx + 1 :] if allow_int_here or left == 0 else (k_j,)
+                        for right in ends:
+                            if left == 0 and right == k_j:
+                                continue
+                            qs, qe = s_j + left * p_l, s_j + right * p_l
+                            if (qs, qe, raw_q_u) not in q_seen_occ:
+                                q_seen_occ.add((qs, qe, raw_q_u))
+                                extra_q.append((qs, qe, right - left, raw_q_u))
+
+        # 2. Symmetric EQUAL-only B-run splitting when multiple Q loci (or
+        #    out-of-run Q steps) partition a B run into exact EQUAL sub-runs.
+        #    Split pieces are strictly marked non-maximal (`b_split_by_can`)
+        #    so they ONLY ever produce EQUAL edges, never TANDEM_CNV edges.
+        extra_b: list[tuple[int, int, int, Unit]] = []
+        b_splits_u: set[tuple[int, int, Unit]] = set()
+        b_split_over_budget = False
+        if not q_split_over_budget and (
+            q_loci >= 2 or (q_loci >= 1 and has_extra_q_unit)
+        ):
+            if (len(q_list) + len(extra_q)) ** 2 * len(b_list) > max_unit_pairs:
+                b_split_over_budget = True
+            else:
+                counts_q = [max(ph[2] for ph in grp.phases) for grp in q_disjoint]
+                min_counts_q = [min(ph[2] for ph in grp.phases) for grp in q_disjoint]
+                total_max_q = sum(counts_q)
+                total_min_q = sum(min_counts_q)
+                total_b_all = sum(max(ph[2] for ph in grp.phases) for grp in b_disjoint)
+                allow_internal_b = (q_loci >= 3) or (
+                    q_loci >= 2 and (b_loci >= 2 or has_extra_q_unit)
+                )
+                for s_i, e_i, k_i, raw_b_u in b_list:
+                    if k_i < 2:
+                        continue
+                    if q_loci < 2:
+                        boundaries_b = {0, 1, k_i - 1, k_i}
+                        allow_int_b_here = False
+                    else:
+                        allow_int_b_here = allow_internal_b
+                        b_other = max(0, total_b_all - k_i)
+                        lo_b = min(0, k_i - total_max_q) - b_other
+                        hi_b = max(0, k_i + b_other - total_min_q)
+                        if k_i <= 2 * len(counts_q) + 2:
+                            boundaries_b = set(range(k_i + 1))
+                        elif (hi_b - lo_b + 1) * len(counts_q) ** 2 > max_unit_pairs:
+                            b_split_over_budget = True
+                            break
+                        else:
+                            boundaries_b = {0, 1, k_i - 1, k_i}
+                            for a in range(len(counts_q)):
+                                subtotal = 0
+                                for count in counts_q[a:]:
+                                    subtotal += count
+                                    for shift in range(lo_b, hi_b + 1):
+                                        value = subtotal + shift
+                                        if 0 < value < k_i:
+                                            boundaries_b.update((value, k_i - value))
+                    points_b = sorted(boundaries_b)
+                    n_points_b = len(points_b)
+                    pairs_b = (
+                        n_points_b * (n_points_b - 1) // 2 - 1
+                        if allow_int_b_here
+                        else 2 * (n_points_b - 2)
+                    )
+                    if (pairs_b + len(extra_b) + len(b_list)) * (len(q_list) + len(extra_q)) > max_unit_pairs:
+                        b_split_over_budget = True
+                        break
+                    for idx, left in enumerate(points_b[:-1]):
+                        ends = (
+                            points_b[idx + 1 :]
+                            if allow_int_b_here or left == 0
+                            else (k_i,)
+                        )
+                        for right in ends:
+                            if left == 0 and right == k_i:
+                                continue
+                            bs, be = s_i + left * p_l, s_i + right * p_l
+                            occ_b = (bs, be, raw_b_u)
+                            if occ_b not in b_seen_occ:
+                                b_seen_occ.add(occ_b)
+                                extra_b.append((bs, be, right - left, raw_b_u))
+                                b_splits_u.add(occ_b)
+
+        split_pair_cnt = (len(b_list) + len(extra_b)) * (len(q_list) + len(extra_q))
+        if q_split_over_budget or b_split_over_budget:
+            split_generation_unknown.add(can_u)
+        elif (extra_q or extra_b) and split_pair_cnt > max_macro_edges_gen:
+            unsplit_pair_cnt = len(b_list) * len(q_list)
+            if unsplit_pair_cnt <= min(max_unit_pairs, max_macro_edges_gen):
+                deferred_split_units.append(
+                    (can_u, unit_nids, tuple(b_list), tuple(q_list))
+                )
+            else:
+                split_generation_unknown.add(can_u)
+        else:
+            if extra_q:
+                q_list.extend(extra_q)
+            if extra_b:
+                b_list.extend(extra_b)
+                b_split_by_can[can_u] = b_splits_u
 
     # Macro-edge tuple:
     # (i1, i2, j1, j2, kind["SV_CNV"|"SUB_CNV"|"EQUAL"|"STEP"], can_u, u_bp, k_ref, k_alt, base_sc_4)
@@ -4916,23 +5885,26 @@ def _solve_window_fallback_on_slices(
         first_q_u = min(q_bounds[nid][0] for nid in unit_nids)
         last_q_u = max(q_bounds[nid][1] for nid in unit_nids)
 
+        b_splits_u = b_split_by_can.get(can_u, set())
         for i1, i2, k_ref, raw_b in b_list:
             b_has_left = first_b_u < i1
             b_has_right = last_b_u >= i2
+            is_maximal_b = (i1, i2, raw_b) not in b_splits_u
             for j1, j2, k_alt, raw_q in q_list:
                 if k_ref == k_alt:
                     if raw_b != raw_q:
-                        # Equal-copy rotated arrays have two phase-aligned overlaps.
-                        # Their exact steps still compete with CNV edges elsewhere.
-                        shift = _find_rotation_shift(raw_b, raw_q)
-                        if shift > 0:
-                            for r_off, q_off in ((shift, 0), (0, len(raw_b) - shift)):
-                                length = i2 - i1 - max(r_off, q_off)
-                                if length > 0:
-                                    r_start, q_start = i1 + r_off, j1 + q_off
-                                    step_overlaps.add(
-                                        (r_start, r_start + length, q_start, q_start + length)
-                                    )
+                        if is_maximal_b:
+                            # Equal-copy rotated arrays have two phase-aligned overlaps.
+                            # Their exact steps still compete with CNV edges elsewhere.
+                            shift = _find_rotation_shift(raw_b, raw_q)
+                            if shift > 0:
+                                for r_off, q_off in ((shift, 0), (0, len(raw_b) - shift)):
+                                    length = i2 - i1 - max(r_off, q_off)
+                                    if length > 0:
+                                        r_start, q_start = i1 + r_off, j1 + q_off
+                                        step_overlaps.add(
+                                            (r_start, r_start + length, q_start, q_start + length)
+                                        )
                         continue
                     # Equal-copy same-phase matches represent STEP_MATCH chains and are
                     # never subject to TANDEM_CNV unorphaned-flank pruning.
@@ -4948,6 +5920,8 @@ def _solve_window_fallback_on_slices(
                     macro_edges.append(
                         (i1, i2, j1, j2, e_kind, can_u, u_bp, k_ref, k_alt, sc4)
                     )
+                    continue
+                if not is_maximal_b:
                     continue
                 if max(k_ref, k_alt) < 2:
                     continue
@@ -4975,60 +5949,147 @@ def _solve_window_fallback_on_slices(
             (i1, i2, j1, j2, "STEP", (), bp, 1, 1, (2 * bp, bp, 0, 0))
         )
 
-    # Add low-multiplicity shared 1-to-1 STEP_MATCH anchors (and multi-locus boundary 1-copy matches)
-    if macro_edges:
-        b_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
-        q_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
-        for ii, tk_b in enumerate(b_toks):
-            if tk_b is not None:
-                b_pos_by_tok[tk_b].append(ii)
-        for jj, tk_q in enumerate(q_toks):
-            if tk_q is not None and tk_q in b_pos_by_tok:
-                q_pos_by_tok[tk_q].append(jj)
-        added_step_pairs: set[tuple[int, int]] = set()
-        for tk_s, b_ps in b_pos_by_tok.items():
-            q_ps = q_pos_by_tok.get(tk_s)
-            if not q_ps:
-                continue
-            if len(b_ps) * len(q_ps) <= 16:
-                st_bp = _unit_bp_local((tk_s,))
-                for ii in b_ps:
-                    for jj in q_ps:
-                        if (ii, jj) not in eq_diag_cells:
-                            added_step_pairs.add((ii, jj))
-                            macro_edges.append(
-                                (
-                                    ii,
-                                    ii + 1,
-                                    jj,
-                                    jj + 1,
-                                    "STEP",
-                                    (tk_s,),
-                                    st_bp,
-                                    1,
-                                    1,
-                                    (2 * st_bp, st_bp, 0, 0),
-                                )
+    # Add shared 1-to-1 STEP_MATCH candidates within budget and track high-multiplicity
+    # tokens for exact post-solve optimality verification.
+    deferred_step_tokens: list[tuple[tuple[str, str], list[int], list[int]]] = []
+    b_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+    q_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+    for ii, tk_b in enumerate(b_toks):
+        if tk_b is not None:
+            b_pos_by_tok[tk_b].append(ii)
+    for jj, tk_q in enumerate(q_toks):
+        if tk_q is not None and tk_q in b_pos_by_tok:
+            q_pos_by_tok[tk_q].append(jj)
+    added_step_pairs: set[tuple[int, int]] = set()
+    max_macro_edges = 512
+    step_edge_budget = min(256, max(16, max_macro_edges - len(macro_edges)))
+    for pair_cnt, tk_s, b_ps, q_ps in sorted(
+        (
+            (len(b_pos_by_tok[tk]) * len(q_pos_by_tok[tk]), tk, b_pos_by_tok[tk], q_pos_by_tok[tk])
+            for tk in q_pos_by_tok
+        ),
+        key=lambda item: (item[0], item[1]),
+    ):
+        if pair_cnt <= min(step_edge_budget, generation_budget):
+            st_bp = _unit_bp_local((tk_s,))
+            generation_budget -= pair_cnt
+            for ii in b_ps:
+                for jj in q_ps:
+                    if (ii, jj) not in eq_diag_cells:
+                        added_step_pairs.add((ii, jj))
+                        macro_edges.append(
+                            (
+                                ii,
+                                ii + 1,
+                                jj,
+                                jj + 1,
+                                "STEP",
+                                (tk_s,),
+                                st_bp,
+                                1,
+                                1,
+                                (2 * st_bp, st_bp, 0, 0),
                             )
-        for ii, jj in sorted(multi_locus_single_step_pairs):
-            if (ii, jj) not in added_step_pairs and (ii, jj) not in eq_diag_cells:
-                tk_m = b_toks[ii]
-                assert tk_m is not None
-                st_bp = _unit_bp_local((tk_m,))
-                macro_edges.append(
-                    (
-                        ii,
-                        ii + 1,
-                        jj,
-                        jj + 1,
-                        "STEP",
-                        (tk_m,),
-                        st_bp,
-                        1,
-                        1,
-                        (2 * st_bp, st_bp, 0, 0),
-                    )
+                        )
+                        step_edge_budget -= 1
+        else:
+            deferred_step_tokens.append((tk_s, b_ps, q_ps))
+    for ii, jj in sorted(multi_locus_single_step_pairs):
+        if (ii, jj) not in added_step_pairs and (ii, jj) not in eq_diag_cells:
+            tk_m = b_toks[ii]
+            assert tk_m is not None
+            st_bp = _unit_bp_local((tk_m,))
+            macro_edges.append(
+                (
+                    ii,
+                    ii + 1,
+                    jj,
+                    jj + 1,
+                    "STEP",
+                    (tk_m,),
+                    st_bp,
+                    1,
+                    1,
+                    (2 * st_bp, st_bp, 0, 0),
                 )
+            )
+
+    # Canonicalize overlapping/touching EQUAL & STEP edges on each diagonal into
+    # non-overlapping elementary segments at all active row/col breakpoints so every
+    # competing diagonal entry/exit is reachable without duplicate diagonal paths.
+    non_diag_macro: list[MacroEdge] = []
+    diag_by_offset: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+    row_cuts: set[int] = {0, m_w}
+    col_cuts: set[int] = {0, n_w}
+    for me in macro_edges:
+        if me[4] in ("EQUAL", "STEP"):
+            diag_by_offset[me[0] - me[2]].append((me[0], me[1]))
+        else:
+            non_diag_macro.append(me)
+        row_cuts.add(me[0])
+        row_cuts.add(me[1])
+        col_cuts.add(me[2])
+        col_cuts.add(me[3])
+    if diag_by_offset:
+        ref_cum_p2 = [0] * (m_w + 1)
+        for idx_r_p2 in range(m_w):
+            ref_cum_p2[idx_r_p2 + 1] = ref_cum_p2[idx_r_p2] + (
+                graph.ref_step_ranges[r_lo_w + idx_r_p2][1]
+                - graph.ref_step_ranges[r_lo_w + idx_r_p2][0]
+            )
+        sorted_rows = sorted(row_cuts)
+        canon_diag_macro: list[MacroEdge] = []
+        for d_off, iv_list in sorted(diag_by_offset.items()):
+            iv_list.sort()
+            merged_d: list[tuple[int, int]] = []
+            for s_iv, e_iv in iv_list:
+                if merged_d and s_iv <= merged_d[-1][1]:
+                    merged_d[-1] = (merged_d[-1][0], max(merged_d[-1][1], e_iv))
+                else:
+                    merged_d.append((s_iv, e_iv))
+            cuts_d = sorted(row_cuts | {c + d_off for c in col_cuts})
+            for u_s, u_e in merged_d:
+                pos_c = bisect.bisect_right(cuts_d, u_s)
+                cur_c = u_s
+                while pos_c < len(cuts_d) and cuts_d[pos_c] < u_e:
+                    nxt_c = cuts_d[pos_c]
+                    if nxt_c > cur_c:
+                        seg_bp = ref_cum_p2[nxt_c] - ref_cum_p2[cur_c]
+                        tk_seg = (b_toks[cur_c],) if (nxt_c - cur_c == 1 and b_toks[cur_c] is not None) else ()
+                        canon_diag_macro.append(
+                            (
+                                cur_c,
+                                nxt_c,
+                                cur_c - d_off,
+                                nxt_c - d_off,
+                                "STEP",
+                                tk_seg,  # type: ignore[arg-type]
+                                seg_bp,
+                                1,
+                                1,
+                                (2 * seg_bp, seg_bp, 0, 0),
+                            )
+                        )
+                        cur_c = nxt_c
+                    pos_c += 1
+                if cur_c < u_e:
+                    seg_bp = ref_cum_p2[u_e] - ref_cum_p2[cur_c]
+                    tk_seg = (b_toks[cur_c],) if (u_e - cur_c == 1 and b_toks[cur_c] is not None) else ()
+                    canon_diag_macro.append(
+                        (
+                            cur_c,
+                            u_e,
+                            cur_c - d_off,
+                            u_e - d_off,
+                            "STEP",
+                            tk_seg,  # type: ignore[arg-type]
+                            seg_bp,
+                            1,
+                            1,
+                            (2 * seg_bp, seg_bp, 0, 0),
+                        )
+                    )
+        macro_edges = non_diag_macro + canon_diag_macro
 
     q_cum_rel: list[int] | None = None
 
@@ -5068,7 +6129,11 @@ def _solve_window_fallback_on_slices(
         any(not _is_full_step(st) for st in r_slice)
         or any(not _is_full_step(st) for st in b_slice)
     )
-    min_hom_bp_win = min(19, max(0, ref_e_w - ref_s_w))
+    min_hom_bp_win = (
+        _min_hom_bp_override
+        if _min_hom_bp_override is not None
+        else min(19, max(0, ref_e_w - ref_s_w))
+    )
     box_hom_cache: dict[
         tuple[int, int, int, int],
         tuple[list[tuple[int, int]], list[tuple[int, int]], bool, bool],
@@ -5187,6 +6252,8 @@ def _solve_window_fallback_on_slices(
         prv_b = 0
         prv_q = 0
         qc_list = _ensure_q_cum_rel()
+        step_runs_c: list[tuple[int, int]] = []
+        prev_was_step = False
         for edge in chain_edges:
             i1, i2, j1, j2, ek, can_u, _, kr, ka, _ = edge
             gaps_c.append((prv_b, i1, prv_q, j1))
@@ -5198,17 +6265,15 @@ def _solve_window_fallback_on_slices(
                 r_used_base.append((c_bp_s - ref_s_w, c_bp_e - ref_s_w))
             if qc_list[j2] > qc_list[j1]:
                 q_used_base.append((qc_list[j1], qc_list[j2]))
-            if ek == "EQUAL":
-                eq_set.add((c_abs_lo, c_abs_hi, can_u, kr))
+            if ek in ("EQUAL", "STEP"):
                 matched_ranks_c.update(range(c_abs_lo, c_abs_hi))
-            elif ek == "STEP":
-                for ii in range(i1, i2):
-                    rank = r_lo_w + ii
-                    token = b_toks[ii]
-                    assert token is not None
-                    matched_ranks_c.add(rank)
-                    eq_set.add((rank, rank + 1, (token,), 1))
+                if prev_was_step and prv_b == i1 and prv_q == j1:
+                    step_runs_c[-1] = (step_runs_c[-1][0], i2)
+                else:
+                    step_runs_c.append((i1, i2))
+                prev_was_step = True
             else:
+                prev_was_step = False
                 ck_l: CNVLocusKey = (c_abs_lo, c_abs_hi, can_u)
                 c_map[ck_l] = _cnv_observation(edge)
                 if ek == "SV_CNV" and ka < kr:
@@ -5216,6 +6281,50 @@ def _solve_window_fallback_on_slices(
             prv_b = i2
             prv_q = j2
         gaps_c.append((prv_b, m_w, prv_q, n_w))
+        for sr_lo, sr_hi in step_runs_c:
+            run_len = sr_hi - sr_lo
+            if run_len <= 32:
+                for off_a in range(run_len):
+                    for off_b in range(off_a, run_len):
+                        span_l = off_b - off_a + 1
+                        toks_sr = tuple(
+                            b_toks[ii]
+                            for ii in range(sr_lo + off_a, sr_lo + off_a + span_l)
+                        )
+                        if any(tk is None for tk in toks_sr):
+                            continue
+                        for p_try in range(1, span_l + 1):
+                            if span_l % p_try == 0 and toks_sr == toks_sr[:p_try] * (
+                                span_l // p_try
+                            ):
+                                u_can = canonical_rotation(toks_sr[:p_try])  # type: ignore[arg-type]
+                                eq_set.add(
+                                    (
+                                        r_lo_w + sr_lo + off_a,
+                                        r_lo_w + sr_lo + off_a + span_l,
+                                        u_can,
+                                        span_l // p_try,
+                                    )
+                                )
+                                break
+            else:
+                run_toks = tuple(b_toks[ii] for ii in range(sr_lo, sr_hi))
+                if all(tk is not None for tk in run_toks):
+                    for st_r, en_r, p_r in primitive_runs(run_toks):
+                        if (en_r - st_r) % p_r == 0:
+                            u_can = canonical_rotation(run_toks[st_r : st_r + p_r])  # type: ignore[arg-type]
+                            eq_set.add(
+                                (
+                                    r_lo_w + sr_lo + st_r,
+                                    r_lo_w + sr_lo + en_r,
+                                    u_can,
+                                    (en_r - st_r) // p_r,
+                                )
+                            )
+                    per_full = _extract_primitive_period(r_slice[sr_lo:sr_hi])
+                    if per_full is not None:
+                        u_can_f, k_full = per_full
+                        eq_set.add((r_lo_w + sr_lo, r_lo_w + sr_hi, u_can_f, k_full))
 
         if not resolve_residuals:
             for g_b_lo, g_b_hi, g_q_lo, g_q_hi in gaps_c:
@@ -5927,9 +7036,125 @@ def _solve_window_fallback_on_slices(
             for parts in chain_parts
         ]
 
+    if complete_macro and deferred_split_units:
+        qc_ds = _ensure_q_cum_rel()
+        for can_ds, u_nids_ds, _, _ in deferred_split_units:
+            b_pos_ds = [ii for ii, tk in enumerate(b_toks) if tk is not None and tk[0] in u_nids_ds]
+            q_pos_ds = [jj for jj, tk in enumerate(q_toks) if tk is not None and tk[0] in u_nids_ds]
+            tot_b_bp_ds = sum(
+                graph.ref_step_ranges[r_lo_w + ii][1] - graph.ref_step_ranges[r_lo_w + ii][0]
+                for ii in b_pos_ds
+            )
+            tot_q_bp_ds = sum(qc_ds[jj + 1] - qc_ds[jj] for jj in q_pos_ds)
+            req_ret_bp_ds = min(tot_b_bp_ds, tot_q_bp_ds)
+            min_b_ds, max_b_ds = (b_pos_ds[0], b_pos_ds[-1] + 1) if b_pos_ds else (0, 0)
+            min_q_ds, max_q_ds = (q_pos_ds[0], q_pos_ds[-1] + 1) if q_pos_ds else (0, 0)
+            sat_ds = True
+            for ch_ds in chains_to_eval:
+                used_b_bp = 0
+                used_q_bp = 0
+                ret_bp_ds = 0
+                cnv_bp_ds = 0
+                for idx_e_ds, e_ds in enumerate(ch_ds):
+                    i1_e, i2_e, j1_e, j2_e, ek_e, can_e, u_bp_e, kr_e, ka_e, _ = e_ds
+                    if idx_e_ds > 0:
+                        pi2, pj2 = ch_ds[idx_e_ds - 1][1], ch_ds[idx_e_ds - 1][3]
+                        if pi2 < i1_e and max(pi2, min_b_ds) < min(i1_e, max_b_ds):
+                            sat_ds = False
+                            break
+                        if pj2 < j1_e and max(pj2, min_q_ds) < min(j1_e, max_q_ds):
+                            sat_ds = False
+                            break
+                    if ek_e in ("EQUAL", "STEP"):
+                        for ii in range(i1_e, i2_e):
+                            tk_ii = b_toks[ii]
+                            if tk_ii is not None and tk_ii[0] in u_nids_ds:
+                                sbp = (
+                                    graph.ref_step_ranges[r_lo_w + ii][1]
+                                    - graph.ref_step_ranges[r_lo_w + ii][0]
+                                )
+                                used_b_bp += sbp
+                                used_q_bp += sbp
+                                ret_bp_ds += sbp
+                    elif ek_e in ("SV_CNV", "SUB_CNV"):
+                        if can_e == can_ds:
+                            used_b_bp += kr_e * u_bp_e
+                            used_q_bp += ka_e * u_bp_e
+                            ret_bp_ds += min(kr_e, ka_e) * u_bp_e
+                            cnv_bp_ds += (kr_e + ka_e) * u_bp_e
+                            if tot_b_bp_ds != tot_q_bp_ds:
+                                if idx_e_ds > 0:
+                                    pe = ch_ds[idx_e_ds - 1]
+                                    if pe[1] != i1_e or pe[3] != j1_e or pe[5] == can_ds:
+                                        sat_ds = False
+                                        break
+                                if idx_e_ds + 1 < len(ch_ds):
+                                    ne = ch_ds[idx_e_ds + 1]
+                                    if ne[0] != i2_e or ne[2] != j2_e or ne[5] == can_ds:
+                                        sat_ds = False
+                                        break
+                        elif any(tk_u[0] in u_nids_ds for tk_u in can_e):
+                            sat_ds = False
+                            break
+                if not sat_ds:
+                    break
+                if (
+                    used_b_bp != tot_b_bp_ds
+                    or used_q_bp != tot_q_bp_ds
+                    or ret_bp_ds != req_ret_bp_ds
+                    or (tot_b_bp_ds != tot_q_bp_ds and cnv_bp_ds != tot_b_bp_ds + tot_q_bp_ds)
+                ):
+                    sat_ds = False
+                    break
+            if not sat_ds:
+                complete_macro = False
+                generation_unknown.append((min_b_ds, max_b_ds, min_q_ds, max_q_ds))
+                for ch_ds in chains_to_eval:
+                    for e_ds in ch_ds:
+                        if e_ds[4] in ("SV_CNV", "SUB_CNV") and (
+                            e_ds[5] == can_ds or max(e_ds[0], min_b_ds) < min(e_ds[1], max_b_ds)
+                        ):
+                            extra_ambig_cnvs.add((r_lo_w + e_ds[0], r_lo_w + e_ds[1], e_ds[5]))
+
     if generation_unknown:
         complete_macro = False
         extra_ambig_cnvs.update(generation_ambiguous)
+
+    if complete_macro and deferred_step_tokens:
+        for tk_d, b_ps_d, q_ps_d in deferred_step_tokens:
+            req_b = len(b_ps_d)
+            req_q = len(q_ps_d)
+            req_ret = min(req_b, req_q)
+            saturated_all = True
+            for ch_d in chains_to_eval:
+                used_b_d = 0
+                used_q_d = 0
+                ret_d = 0
+                for e_d in ch_d:
+                    i1_d, i2_d, j1_d, j2_d, ek_d, can_d, _, kr_d, ka_d, _ = e_d
+                    if ek_d in ("EQUAL", "STEP"):
+                        cnt_d = sum(1 for ii in range(i1_d, i2_d) if b_toks[ii] == tk_d)
+                        used_b_d += cnt_d
+                        used_q_d += cnt_d
+                        ret_d += cnt_d
+                    else:
+                        cnt_u_d = sum(1 for tk_u in can_d if tk_u == tk_d)
+                        if cnt_u_d:
+                            used_b_d += kr_d * cnt_u_d
+                            used_q_d += ka_d * cnt_u_d
+                            ret_d += min(kr_d, ka_d) * cnt_u_d
+                if not ((used_b_d == req_b or used_q_d == req_q) and ret_d == req_ret):
+                    saturated_all = False
+                    break
+            if not saturated_all:
+                complete_macro = False
+                ub_lo, ub_hi = b_ps_d[0], b_ps_d[-1] + 1
+                generation_unknown.append((ub_lo, ub_hi, q_ps_d[0], q_ps_d[-1] + 1))
+                for ch_d in chains_to_eval:
+                    for e_d in ch_d:
+                        if e_d[4] in ("SV_CNV", "SUB_CNV"):
+                            if max(e_d[0], ub_lo) < min(e_d[1], ub_hi):
+                                extra_ambig_cnvs.add((r_lo_w + e_d[0], r_lo_w + e_d[1], e_d[5]))
 
     # Aggregate projections across all optimal chains by exact intersection / union
     per_c_cnvs: list[dict[CNVLocusKey, WindowCNVObservation]] = []
@@ -6000,23 +7225,106 @@ def _solve_window_fallback_on_slices(
         tuple(merge_intervals(all_loss_ivs)) if all_loss_ivs else ()
     )
 
-    return _SolvedContigWindow(
-        anc_l=anc_l_w,
-        anc_r=anc_r_w,
-        member_tdev_indices=kept_tup,
-        is_single_full_tdev=is_single_full,
-        win_has_mh=bool(mh_w),
-        fallback_reason=fb_reason,
-        unambiguous_cnvs=tuple(unamb_cnvs_out),
-        subthreshold_cnvs=tuple(sub_cnvs_out),
-        ambiguous_cnv_loci=tuple(sorted(ambig_cnvs_out)),
-        unambiguous_dels=tuple(common_dels_fb),
-        has_del_ambiguity=any_del_amb,
-        equal_copy_spans=common_eq_fb,
-        non_preserved_ref_bp_ivs=merged_np_out,
-        matched_1to1_ranks=common_mr_fb,
-        internal_ins_ranks=tuple(sorted(union_ins_r)),
-        unmatched_ins_node_ids=tuple(sorted(union_unm_nids)),
+    # When Phase 2 solved completely with pure DEL/INS gaps only (no 2-sided
+    # unaligned boxes that might hold homology/inversions), also return exact
+    # compressed TransitionEdge paths for Phase 1 cross-segment stitching.
+    out_compressed_paths: tuple[tuple[_TransitionEdge, ...], ...] | None = None
+    if complete_macro and not has_partial_win:
+        can_convert_p2 = True
+        conv_paths: list[tuple[_TransitionEdge, ...]] = []
+        for ch_e in chains_to_eval:
+            t_edges: list[_TransitionEdge] = []
+            prv_b_c = 0
+            prv_q_c = 0
+            for e_c in ch_e:
+                i1_c, i2_c, j1_c, j2_c, ek_c, can_c, u_bp_c, kr_c, ka_c, sc4_c = e_c
+                if i1_c > prv_b_c and j1_c > prv_q_c:
+                    can_convert_p2 = False
+                    break
+                if i1_c > prv_b_c:
+                    t_edges.append(
+                        _TransitionEdge(
+                            "DEL", prv_b_c, i1_c, prv_q_c, prv_q_c, (0, 0, 0, 0, 0, -1)
+                        )
+                    )
+                if j1_c > prv_q_c:
+                    t_edges.append(
+                        _TransitionEdge(
+                            "INS", i1_c, i1_c, prv_q_c, j1_c, (0, 0, 0, 0, 0, -1)
+                        )
+                    )
+                if ek_c in ("EQUAL", "STEP"):
+                    t_edges.append(
+                        _TransitionEdge(
+                            "STEP_MATCH",
+                            i1_c,
+                            i2_c,
+                            j1_c,
+                            j2_c,
+                            (sc4_c[0], sc4_c[1], 0, 0, 0, 0),
+                        )
+                    )
+                else:
+                    p_len_c = len(can_c)
+                    r_sh_c = _find_rotation_shift(
+                        tuple(b_toks[i1_c : i1_c + p_len_c]),  # type: ignore[arg-type]
+                        tuple(q_toks[j1_c : j1_c + p_len_c]),  # type: ignore[arg-type]
+                    )
+                    t_edges.append(
+                        _TransitionEdge(
+                            kind="TANDEM_CNV",
+                            i1=i1_c,
+                            i2=i2_c,
+                            j1=j1_c,
+                            j2=j2_c,
+                            base_score=(sc4_c[0], sc4_c[1], 0, 0, sc4_c[2], sc4_c[3]),
+                            unit_tokens=can_c,
+                            unit_bp=u_bp_c,
+                            k_ref=kr_c,
+                            k_alt=ka_c,
+                            rot_shift=max(0, r_sh_c),
+                            is_sv_cnv=(ek_c == "SV_CNV"),
+                        )
+                    )
+                prv_b_c = i2_c
+                prv_q_c = j2_c
+            if not can_convert_p2:
+                break
+            if m_w > prv_b_c and n_w > prv_q_c:
+                can_convert_p2 = False
+                break
+            if m_w > prv_b_c:
+                t_edges.append(
+                    _TransitionEdge("DEL", prv_b_c, m_w, prv_q_c, prv_q_c, (0, 0, 0, 0, 0, -1))
+                )
+            if n_w > prv_q_c:
+                t_edges.append(
+                    _TransitionEdge("INS", m_w, m_w, prv_q_c, n_w, (0, 0, 0, 0, 0, -1))
+                )
+            conv_paths.append(tuple(t_edges))
+        if can_convert_p2 and conv_paths:
+            out_compressed_paths = tuple(conv_paths)
+
+    return (
+        _SolvedContigWindow(
+            anc_l=anc_l_w,
+            anc_r=anc_r_w,
+            member_tdev_indices=kept_tup,
+            is_single_full_tdev=is_single_full,
+            win_has_mh=bool(mh_w),
+            fallback_reason=fb_reason,
+            unambiguous_cnvs=tuple(unamb_cnvs_out),
+            subthreshold_cnvs=tuple(sub_cnvs_out),
+            ambiguous_cnv_loci=tuple(sorted(ambig_cnvs_out)),
+            unambiguous_dels=tuple(common_dels_fb),
+            has_del_ambiguity=any_del_amb,
+            equal_copy_spans=common_eq_fb,
+            non_preserved_ref_bp_ivs=merged_np_out,
+            matched_1to1_ranks=common_mr_fb,
+            internal_ins_ranks=tuple(sorted(union_ins_r)),
+            unmatched_ins_node_ids=tuple(sorted(union_unm_nids)),
+        ),
+        out_compressed_paths,
     )
 
 

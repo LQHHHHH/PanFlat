@@ -95,6 +95,7 @@ from panflat.repeat_guard import (
     merge_intervals,
     subtract_intervals,
 )
+from panflat.tandem_runs import primitive_runs
 
 if TYPE_CHECKING:
     from panflat.linearizer import SubproblemStateKey, _ContigAnalysis
@@ -377,9 +378,11 @@ def _cum_bp_for_steps(
     return lens, cum
 
 
-def _verify_path_single_consumption_and_replay(
+def _verify_path_core(
     prob: WindowProblem,
     path: Sequence[_TransitionEdge],
+    *,
+    allow_compressed_steps: bool,
 ) -> tuple[bool, bool]:
     """
     Independently verify:
@@ -407,13 +410,19 @@ def _verify_path_single_consumption_and_replay(
             used_q[jj] += 1
 
         if e.kind == "STEP_MATCH":
-            if (e.i2 - e.i1 != 1) or (e.j2 - e.j1 != 1):
+            span = e.i2 - e.i1
+            if span <= 0 or (e.j2 - e.j1) != span:
                 return True, False
-            sb = prob.ref_steps[e.i1]
-            sq = prob.branch_steps[e.j1]
-            if (sb.node_id, sb.orient) != (sq.node_id, sq.orient):
+            if not allow_compressed_steps and span != 1:
                 return True, False
-            replayed_seqs.append(_step_seq(sb, prob.nodes).upper())
+            for off in range(span):
+                sb = prob.ref_steps[e.i1 + off]
+                sq = prob.branch_steps[e.j1 + off]
+                if (not _is_full_step(sb)) or (not _is_full_step(sq)):
+                    return True, False
+                if (sb.node_id, sb.orient) != (sq.node_id, sq.orient):
+                    return True, False
+                replayed_seqs.append(_step_seq(sb, prob.nodes).upper())
         elif e.kind == "INV_STEP_MATCH":
             if (e.i2 - e.i1 != 1) or (e.j2 - e.j1 != 1):
                 return True, False
@@ -468,11 +477,30 @@ def _verify_path_single_consumption_and_replay(
     return single_ok, replay_ok
 
 
-def _project_single_path_observables(
+def _verify_path_single_consumption_and_replay(
+    prob: WindowProblem,
+    path: Sequence[_TransitionEdge],
+) -> tuple[bool, bool]:
+    return _verify_path_core(prob, path, allow_compressed_steps=False)
+
+
+def _verify_compressed_path(
+    prob: WindowProblem,
+    path: Sequence[_TransitionEdge],
+) -> tuple[bool, bool]:
+    return _verify_path_core(prob, path, allow_compressed_steps=True)
+
+
+def _project_path_observables_core(
     prob: WindowProblem,
     path: Sequence[_TransitionEdge],
     ref_cum: Sequence[int],
     cfg: ShadowSolverConfig,
+    *,
+    allow_compressed_steps: bool,
+    q_cum: Sequence[int] | None = None,
+    b_full_up: str | None = None,
+    q_full_up: str | None = None,
 ) -> tuple[
     dict[CNVLocusKey, WindowCNVObservation],
     tuple[tuple[int, int], ...],
@@ -490,9 +518,10 @@ def _project_single_path_observables(
     raw_del_rel_ivs: list[tuple[int, int]] = []
     sv_loss_abs_ivs: list[tuple[int, int]] = []
     ins_q_rel_ivs: list[tuple[int, int]] = []
-    _, q_cum = _cum_bp_for_steps(prob.branch_steps, prob.nodes)
+    if q_cum is None:
+        _, q_cum = _cum_bp_for_steps(prob.branch_steps, prob.nodes)
 
-    match_pairs: list[tuple[int, int]] = []
+    step_runs: list[tuple[int, int, int]] = []
     matched_ranks: set[int] = set()
     ins_ranks: set[int] = set()
     unmatched_q_nids: set[str] = set()
@@ -525,8 +554,13 @@ def _project_single_path_observables(
             if (inv_e - inv_s) >= min_sv_len:
                 sv_loss_abs_ivs.append((inv_s, inv_e))
         elif e.kind == "STEP_MATCH":
-            match_pairs.append((e.i1, e.j1))
-            matched_ranks.add(r0 + e.i1)
+            span = e.i2 - e.i1
+            if step_runs and step_runs[-1][0] + step_runs[-1][2] == e.i1 and step_runs[-1][1] + step_runs[-1][2] == e.j1:
+                prev_i, prev_j, prev_len = step_runs[-1]
+                step_runs[-1] = (prev_i, prev_j, prev_len + span)
+            else:
+                step_runs.append((e.i1, e.j1, span))
+            matched_ranks.update(range(r0 + e.i1, r0 + e.i2))
         elif e.kind == "INS":
             ins_ranks.add(r0 + e.i1)
             for jj in range(e.j1, e.j2):
@@ -557,12 +591,14 @@ def _project_single_path_observables(
         total_b_bp = ref_cum[-1]
         total_q_bp = q_cum[-1]
         merged_ins_q = merge_intervals(ins_q_rel_ivs)
-        b_full_up = "".join(
-            _step_seq(st, prob.nodes).upper() for st in prob.ref_steps
-        )
-        q_full_up = "".join(
-            _step_seq(st, prob.nodes).upper() for st in prob.branch_steps
-        )
+        if b_full_up is None:
+            b_full_up = "".join(
+                _step_seq(st, prob.nodes).upper() for st in prob.ref_steps
+            )
+        if q_full_up is None:
+            q_full_up = "".join(
+                _step_seq(st, prob.nodes).upper() for st in prob.branch_steps
+            )
         free_b_concat = "".join(b_full_up[rs:re] for rs, re in merged_del_rel)
         free_q_concat = "".join(q_full_up[qs:qe] for qs, qe in merged_ins_q)
         min_fl = min(
@@ -613,29 +649,66 @@ def _project_single_path_observables(
 
     # Record contiguous STEP_MATCH runs so active multi-sample CNV loci can read k = k_ref
     eq_spans: set[tuple[int, int, tuple[tuple[str, str], ...], int]] = set()
-    n_mp = len(match_pairs)
-    for a_idx in range(n_mp):
-        for b_idx in range(a_idx, n_mp):
-            i_s, j_s = match_pairs[a_idx]
-            i_e, j_e = match_pairs[b_idx]
-            span_l = b_idx - a_idx + 1
-            if (i_e - i_s + 1) != span_l or (j_e - j_s + 1) != span_l:
-                break
-            toks = tuple(
+    for i_s, _j_s, run_len in step_runs:
+        if (not allow_compressed_steps) or run_len <= 32:
+            for off_a in range(run_len):
+                for off_b in range(off_a, run_len):
+                    span_l = off_b - off_a + 1
+                    toks = tuple(
+                        (prob.ref_steps[ii].node_id, prob.ref_steps[ii].orient)
+                        for ii in range(i_s + off_a, i_s + off_a + span_l)
+                    )
+                    for p_try in range(1, span_l + 1):
+                        if span_l % p_try == 0 and toks == toks[:p_try] * (
+                            span_l // p_try
+                        ):
+                            u_can = canonical_rotation(toks[:p_try])
+                            if not any(nid in unmatched_q_nids for nid, _ in u_can):
+                                eq_spans.add(
+                                    (
+                                        r0 + i_s + off_a,
+                                        r0 + i_s + off_a + span_l,
+                                        u_can,
+                                        span_l // p_try,
+                                    )
+                                )
+                            break
+        else:
+            run_toks = tuple(
                 (prob.ref_steps[ii].node_id, prob.ref_steps[ii].orient)
-                for ii in range(i_s, i_s + span_l)
+                for ii in range(i_s, i_s + run_len)
             )
-            # Brute/direct period of toks
-            for p_try in range(1, span_l + 1):
-                if span_l % p_try == 0 and toks == toks[:p_try] * (
-                    span_l // p_try
-                ):
-                    u_can = canonical_rotation(toks[:p_try])
+            for st_r, en_r, p_r in primitive_runs(run_toks):
+                if (en_r - st_r) % p_r == 0:
+                    u_can = canonical_rotation(run_toks[st_r : st_r + p_r])
                     if not any(nid in unmatched_q_nids for nid, _ in u_can):
                         eq_spans.add(
-                            (r0 + i_s, r0 + i_s + span_l, u_can, span_l // p_try)
+                            (
+                                r0 + i_s + st_r,
+                                r0 + i_s + en_r,
+                                u_can,
+                                (en_r - st_r) // p_r,
+                            )
                         )
-                    break
+            # Also record whole-run primitive period when run itself is exact periodic or aperiodic
+            pi_r = [0] * run_len
+            k_r = 0
+            for idx_r in range(1, run_len):
+                tk_r = run_toks[idx_r]
+                while k_r > 0 and tk_r != run_toks[k_r]:
+                    k_r = pi_r[k_r - 1]
+                if tk_r == run_toks[k_r]:
+                    k_r += 1
+                pi_r[idx_r] = k_r
+            p_full = run_len - pi_r[run_len - 1]
+            if p_full < run_len and run_len % p_full == 0:
+                u_can = canonical_rotation(run_toks[:p_full])
+                k_full = run_len // p_full
+            else:
+                u_can = canonical_rotation(run_toks)
+                k_full = 1
+            if not any(nid in unmatched_q_nids for nid, _ in u_can):
+                eq_spans.add((r0 + i_s, r0 + i_s + run_len, u_can, k_full))
 
     return (
         cnv_map,
@@ -648,7 +721,56 @@ def _project_single_path_observables(
     )
 
 
-def _aggregate_optimal_path_projections(
+def _project_single_path_observables(
+    prob: WindowProblem,
+    path: Sequence[_TransitionEdge],
+    ref_cum: Sequence[int],
+    cfg: ShadowSolverConfig,
+) -> tuple[
+    dict[CNVLocusKey, WindowCNVObservation],
+    tuple[tuple[int, int], ...],
+    set[tuple[int, int, tuple[tuple[str, str], ...], int]],
+    tuple[tuple[int, int], ...],
+    set[int],
+    set[int],
+    set[str],
+]:
+    return _project_path_observables_core(
+        prob, path, ref_cum, cfg, allow_compressed_steps=False
+    )
+
+
+def _project_compressed_path_observables(
+    prob: WindowProblem,
+    path: Sequence[_TransitionEdge],
+    ref_cum: Sequence[int],
+    cfg: ShadowSolverConfig,
+    *,
+    q_cum: Sequence[int] | None = None,
+    b_full_up: str | None = None,
+    q_full_up: str | None = None,
+) -> tuple[
+    dict[CNVLocusKey, WindowCNVObservation],
+    tuple[tuple[int, int], ...],
+    set[tuple[int, int, tuple[tuple[str, str], ...], int]],
+    tuple[tuple[int, int], ...],
+    set[int],
+    set[int],
+    set[str],
+]:
+    return _project_path_observables_core(
+        prob,
+        path,
+        ref_cum,
+        cfg,
+        allow_compressed_steps=True,
+        q_cum=q_cum,
+        b_full_up=b_full_up,
+        q_full_up=q_full_up,
+    )
+
+
+def _aggregate_path_projections_core(
     prob: WindowProblem,
     opt_score: ScoreTuple,
     opt_paths: Sequence[Sequence[_TransitionEdge]],
@@ -657,6 +779,8 @@ def _aggregate_optimal_path_projections(
     n_candidate_edges: int,
     homolog_align_ms: float,
     solve_ms: float,
+    *,
+    allow_compressed_steps: bool,
 ) -> WindowSolveResult:
     n_opt = len(opt_paths)
     assert n_opt >= 1
@@ -671,9 +795,23 @@ def _aggregate_optimal_path_projections(
     union_ins_ranks: set[int] = set()
     union_unmatched_q_nids: set[str] = set()
 
+    _, q_cum = _cum_bp_for_steps(prob.branch_steps, prob.nodes)
+    b_full_up = (
+        "".join(_step_seq(st, prob.nodes).upper() for st in prob.ref_steps)
+        if allow_compressed_steps
+        else None
+    )
+    q_full_up = (
+        "".join(_step_seq(st, prob.nodes).upper() for st in prob.branch_steps)
+        if allow_compressed_steps
+        else None
+    )
+
     all_cnv_keys: set[CNVLocusKey] = set()
     for p in opt_paths:
-        s_ok, r_ok = _verify_path_single_consumption_and_replay(prob, p)
+        s_ok, r_ok = _verify_path_core(
+            prob, p, allow_compressed_steps=allow_compressed_steps
+        )
         if not s_ok:
             all_single_ok = False
         if not r_ok:
@@ -686,7 +824,16 @@ def _aggregate_optimal_path_projections(
             m_ranks,
             i_ranks,
             unm_nids,
-        ) = _project_single_path_observables(prob, p, ref_cum, cfg)
+        ) = _project_path_observables_core(
+            prob,
+            p,
+            ref_cum,
+            cfg,
+            allow_compressed_steps=allow_compressed_steps,
+            q_cum=q_cum,
+            b_full_up=b_full_up,
+            q_full_up=q_full_up,
+        )
         per_path_cnvs.append(c_map)
         per_path_dels.append(d_tup)
         per_path_eq.append(eq_set)
@@ -752,6 +899,52 @@ def _aggregate_optimal_path_projections(
         matched_1to1_ranks=common_matched_ranks,
         internal_ins_ranks=tuple(sorted(union_ins_ranks)),
         unmatched_ins_node_ids=tuple(sorted(union_unmatched_q_nids)),
+    )
+
+
+def _aggregate_optimal_path_projections(
+    prob: WindowProblem,
+    opt_score: ScoreTuple,
+    opt_paths: Sequence[Sequence[_TransitionEdge]],
+    ref_cum: Sequence[int],
+    cfg: ShadowSolverConfig,
+    n_candidate_edges: int,
+    homolog_align_ms: float,
+    solve_ms: float,
+) -> WindowSolveResult:
+    return _aggregate_path_projections_core(
+        prob=prob,
+        opt_score=opt_score,
+        opt_paths=opt_paths,
+        ref_cum=ref_cum,
+        cfg=cfg,
+        n_candidate_edges=n_candidate_edges,
+        homolog_align_ms=homolog_align_ms,
+        solve_ms=solve_ms,
+        allow_compressed_steps=False,
+    )
+
+
+def _aggregate_compressed_path_projections(
+    prob: WindowProblem,
+    opt_score: ScoreTuple,
+    opt_paths: Sequence[Sequence[_TransitionEdge]],
+    ref_cum: Sequence[int],
+    cfg: ShadowSolverConfig,
+    n_candidate_edges: int = 0,
+    homolog_align_ms: float = 0.0,
+    solve_ms: float = 0.0,
+) -> WindowSolveResult:
+    return _aggregate_path_projections_core(
+        prob=prob,
+        opt_score=opt_score,
+        opt_paths=opt_paths,
+        ref_cum=ref_cum,
+        cfg=cfg,
+        n_candidate_edges=n_candidate_edges,
+        homolog_align_ms=homolog_align_ms,
+        solve_ms=solve_ms,
+        allow_compressed_steps=True,
     )
 
 
@@ -876,6 +1069,8 @@ def _compute_homolog_blocks(
     ref_lens: Sequence[int],
     ref_cum: Sequence[int],
     cfg: ShadowSolverConfig,
+    *,
+    min_hom_bp_override: int | None = None,
 ) -> tuple[list[_TransitionEdge], float, str | None]:
     """
     Enumerate boundary-tight cross-node sequence-homologous block transitions across
@@ -890,8 +1085,12 @@ def _compute_homolog_blocks(
     if m == 0 or n == 0:
         return [], 0.0, None
     bp0 = prob.ref_bp_offset
-    min_hom_bp = min(19, ref_cum[m])
-    if ref_cum[m] < min_hom_bp:
+    min_hom_bp = (
+        min_hom_bp_override
+        if min_hom_bp_override is not None
+        else min(19, ref_cum[m])
+    )
+    if min_hom_bp <= 0 or ref_cum[m] < min_hom_bp:
         return [], 0.0, None
 
     b_full = "".join(_step_seq(st, prob.nodes).upper() for st in prob.ref_steps)
@@ -1589,44 +1788,61 @@ def solve_window_dag(
        polynomial time via exact path counting (plus direct path projection when
        `N_opt <= 64` for multi-edge merged DEL runs).
     """
+    res, _ = _solve_window_dag_raw(prob, config)
+    return res
+
+
+def _solve_window_dag_raw(
+    prob: WindowProblem,
+    config: ShadowSolverConfig | None = None,
+    *,
+    min_hom_bp_override: int | None = None,
+) -> tuple[WindowSolveResult, tuple[tuple[_TransitionEdge, ...], ...] | None]:
+    """Solve `prob` via 3-mode DAG and also return enumerated optimal paths when complete."""
     cfg = config or ShadowSolverConfig()
     t_start = time.perf_counter()
     m = len(prob.ref_steps)
     n = len(prob.branch_steps)
 
     if m > cfg.dag_max_steps_per_side or n > cfg.dag_max_steps_per_side:
-        return WindowSolveResult(
-            optimal_score=_ZERO_SCORE,
-            n_optimal_paths=0,
-            unambiguous_cnvs=(),
-            ambiguous_cnv_loci=(),
-            unambiguous_dels=(),
-            has_del_ambiguity=False,
-            ambiguous_del_alternatives=(),
-            equal_copy_spans=(),
-            replay_verified=False,
-            single_consumption_verified=False,
-            n_candidate_edges=0,
-            homolog_align_ms=0.0,
-            solve_ms=(time.perf_counter() - t_start) * 1000.0,
-            fallback_reason=f"step_limit({m}x{n}>{cfg.dag_max_steps_per_side})",
+        return (
+            WindowSolveResult(
+                optimal_score=_ZERO_SCORE,
+                n_optimal_paths=0,
+                unambiguous_cnvs=(),
+                ambiguous_cnv_loci=(),
+                unambiguous_dels=(),
+                has_del_ambiguity=False,
+                ambiguous_del_alternatives=(),
+                equal_copy_spans=(),
+                replay_verified=False,
+                single_consumption_verified=False,
+                n_candidate_edges=0,
+                homolog_align_ms=0.0,
+                solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason=f"step_limit({m}x{n}>{cfg.dag_max_steps_per_side})",
+            ),
+            None,
         )
     if (m + 1) * (n + 1) > cfg.dag_max_state_cells:
-        return WindowSolveResult(
-            optimal_score=_ZERO_SCORE,
-            n_optimal_paths=0,
-            unambiguous_cnvs=(),
-            ambiguous_cnv_loci=(),
-            unambiguous_dels=(),
-            has_del_ambiguity=False,
-            ambiguous_del_alternatives=(),
-            equal_copy_spans=(),
-            replay_verified=False,
-            single_consumption_verified=False,
-            n_candidate_edges=0,
-            homolog_align_ms=0.0,
-            solve_ms=(time.perf_counter() - t_start) * 1000.0,
-            fallback_reason=f"cell_limit({(m + 1) * (n + 1)}>{cfg.dag_max_state_cells})",
+        return (
+            WindowSolveResult(
+                optimal_score=_ZERO_SCORE,
+                n_optimal_paths=0,
+                unambiguous_cnvs=(),
+                ambiguous_cnv_loci=(),
+                unambiguous_dels=(),
+                has_del_ambiguity=False,
+                ambiguous_del_alternatives=(),
+                equal_copy_spans=(),
+                replay_verified=False,
+                single_consumption_verified=False,
+                n_candidate_edges=0,
+                homolog_align_ms=0.0,
+                solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason=f"cell_limit({(m + 1) * (n + 1)}>{cfg.dag_max_state_cells})",
+            ),
+            None,
         )
 
     ref_lens, ref_cum = _cum_bp_for_steps(prob.ref_steps, prob.nodes)
@@ -1756,63 +1972,72 @@ def solve_window_dag(
                     )
                 )
                 if total_edges > cfg.dag_max_edges:
-                    return WindowSolveResult(
-                        optimal_score=_ZERO_SCORE,
-                        n_optimal_paths=0,
-                        unambiguous_cnvs=(),
-                        ambiguous_cnv_loci=(),
-                        unambiguous_dels=(),
-                        has_del_ambiguity=False,
-                        ambiguous_del_alternatives=(),
-                        equal_copy_spans=(),
-                        replay_verified=False,
-                        single_consumption_verified=False,
-                        n_candidate_edges=total_edges,
-                        homolog_align_ms=0.0,
-                        solve_ms=(time.perf_counter() - t_start) * 1000.0,
-                        fallback_reason=f"edge_limit(>{cfg.dag_max_edges})",
+                    return (
+                        WindowSolveResult(
+                            optimal_score=_ZERO_SCORE,
+                            n_optimal_paths=0,
+                            unambiguous_cnvs=(),
+                            ambiguous_cnv_loci=(),
+                            unambiguous_dels=(),
+                            has_del_ambiguity=False,
+                            ambiguous_del_alternatives=(),
+                            equal_copy_spans=(),
+                            replay_verified=False,
+                            single_consumption_verified=False,
+                            n_candidate_edges=total_edges,
+                            homolog_align_ms=0.0,
+                            solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                            fallback_reason=f"edge_limit(>{cfg.dag_max_edges})",
+                        ),
+                        None,
                     )
 
     # 4. Homologous block edges
     hom_edges, hom_ms, hom_fb = _compute_homolog_blocks(
-        prob, ref_lens, ref_cum, cfg
+        prob, ref_lens, ref_cum, cfg, min_hom_bp_override=min_hom_bp_override
     )
     if hom_fb is not None:
-        return WindowSolveResult(
-            optimal_score=_ZERO_SCORE,
-            n_optimal_paths=0,
-            unambiguous_cnvs=(),
-            ambiguous_cnv_loci=(),
-            unambiguous_dels=(),
-            has_del_ambiguity=False,
-            ambiguous_del_alternatives=(),
-            equal_copy_spans=(),
-            replay_verified=False,
-            single_consumption_verified=False,
-            n_candidate_edges=total_edges,
-            homolog_align_ms=hom_ms,
-            solve_ms=(time.perf_counter() - t_start) * 1000.0,
-            fallback_reason=hom_fb,
+        return (
+            WindowSolveResult(
+                optimal_score=_ZERO_SCORE,
+                n_optimal_paths=0,
+                unambiguous_cnvs=(),
+                ambiguous_cnv_loci=(),
+                unambiguous_dels=(),
+                has_del_ambiguity=False,
+                ambiguous_del_alternatives=(),
+                equal_copy_spans=(),
+                replay_verified=False,
+                single_consumption_verified=False,
+                n_candidate_edges=total_edges,
+                homolog_align_ms=hom_ms,
+                solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason=hom_fb,
+            ),
+            None,
         )
     for he in hom_edges:
         _add_e(he)
 
     if total_edges > cfg.dag_max_edges:
-        return WindowSolveResult(
-            optimal_score=_ZERO_SCORE,
-            n_optimal_paths=0,
-            unambiguous_cnvs=(),
-            ambiguous_cnv_loci=(),
-            unambiguous_dels=(),
-            has_del_ambiguity=False,
-            ambiguous_del_alternatives=(),
-            equal_copy_spans=(),
-            replay_verified=False,
-            single_consumption_verified=False,
-            n_candidate_edges=total_edges,
-            homolog_align_ms=hom_ms,
-            solve_ms=(time.perf_counter() - t_start) * 1000.0,
-            fallback_reason=f"edge_limit({total_edges}>{cfg.dag_max_edges})",
+        return (
+            WindowSolveResult(
+                optimal_score=_ZERO_SCORE,
+                n_optimal_paths=0,
+                unambiguous_cnvs=(),
+                ambiguous_cnv_loci=(),
+                unambiguous_dels=(),
+                has_del_ambiguity=False,
+                ambiguous_del_alternatives=(),
+                equal_copy_spans=(),
+                replay_verified=False,
+                single_consumption_verified=False,
+                n_candidate_edges=total_edges,
+                homolog_align_ms=hom_ms,
+                solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason=f"edge_limit({total_edges}>{cfg.dag_max_edges})",
+            ),
+            None,
         )
 
     # 5. Forward + Backward DP on 3-mode state space: vid = (i * (n+1) + j) * 3 + mode
@@ -1924,21 +2149,24 @@ def solve_window_dag(
     # fallback rather than approximating DEL consensus by intersecting deleted steps
     # (which could fabricate an unsupported sub-interval DEL `[b, c)` from `[a, c)` vs `[b, d)`).
     if n_opt_paths > cfg.max_enumerated_optimal_paths:
-        return WindowSolveResult(
-            optimal_score=opt_score,
-            n_optimal_paths=n_opt_paths,
-            unambiguous_cnvs=(),
-            ambiguous_cnv_loci=(),
-            unambiguous_dels=(),
-            has_del_ambiguity=False,
-            ambiguous_del_alternatives=(),
-            equal_copy_spans=(),
-            replay_verified=False,
-            single_consumption_verified=False,
-            n_candidate_edges=total_edges,
-            homolog_align_ms=hom_ms,
-            solve_ms=(time.perf_counter() - t_start) * 1000.0,
-            fallback_reason=f"opt_path_limit({n_opt_paths}>{cfg.max_enumerated_optimal_paths})",
+        return (
+            WindowSolveResult(
+                optimal_score=opt_score,
+                n_optimal_paths=n_opt_paths,
+                unambiguous_cnvs=(),
+                ambiguous_cnv_loci=(),
+                unambiguous_dels=(),
+                has_del_ambiguity=False,
+                ambiguous_del_alternatives=(),
+                equal_copy_spans=(),
+                replay_verified=False,
+                single_consumption_verified=False,
+                n_candidate_edges=total_edges,
+                homolog_align_ms=hom_ms,
+                solve_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason=f"opt_path_limit({n_opt_paths}>{cfg.max_enumerated_optimal_paths})",
+            ),
+            None,
         )
 
     opt_paths: list[tuple[_TransitionEdge, ...]] = []
@@ -1955,7 +2183,7 @@ def solve_window_dag(
 
     _collect_opt(0)
     solve_ms = (time.perf_counter() - t_start) * 1000.0
-    return _aggregate_optimal_path_projections(
+    res = _aggregate_optimal_path_projections(
         prob=prob,
         opt_score=opt_score,
         opt_paths=opt_paths,
@@ -1965,6 +2193,7 @@ def solve_window_dag(
         homolog_align_ms=hom_ms,
         solve_ms=solve_ms,
     )
+    return res, tuple(opt_paths)
 
 
 # ============================================================================
