@@ -94,6 +94,7 @@ from panflat.normalizer import (
     orient_contig_top_level,
     project_steps_onto_backbone,
 )
+from panflat.tandem_runs import primitive_runs
 from panflat.repeat_guard import (
     EDLIB_MAX_LEN,
     REF_SUB_BLOCK_SIZE,
@@ -4395,147 +4396,128 @@ def _solve_window_fallback_on_slices(
     b_toks = _extract_tok_list(r_slice)
     q_toks = _extract_tok_list(b_slice)
 
-    def _primitive_unit_of_tuple(
-        raw_t: tuple[tuple[str, str], ...],
-    ) -> tuple[tuple[tuple[str, str], ...], int]:
-        lt = len(raw_t)
-        for p_i in range(1, lt + 1):
-            if lt % p_i == 0:
-                u0 = raw_t[:p_i]
-                k0 = lt // p_i
-                if u0 * k0 == raw_t:
-                    return u0, k0
-        return raw_t, 1
+    # A reference-only gap can join two arrays, including composite units
+    # with many competing rotations. If removing all query-absent node IDs
+    # leaves exactly the directed query, STEP matches attain the maximum
+    # graph coverage AND retain every query base one-to-one. No CNV or
+    # alternative placement can attain both scores with different losses.
+    if m_w > n_w and None not in b_toks and None not in q_toks:
+        query_ids = {token[0] for token in q_toks if token is not None}
+        kept = [i for i, token in enumerate(b_toks) if token and token[0] in query_ids]
+        if len(kept) == n_w and all(b_toks[i] == q_toks[j] for j, i in enumerate(kept)):
+            matched = tuple(r_lo_w + i for i in kept)
+            losses = []
+            prev = anc_l_w
+            for rank in itertools.chain(matched, (anc_r_w,)):
+                if rank > prev + 1:
+                    start = graph.ref_step_ranges[prev][1]
+                    end = graph.ref_step_ranges[rank][0]
+                    if end - start >= config.min_sv_len:
+                        losses.append((start, end))
+                prev = rank
+            return _SolvedContigWindow(
+                anc_l=anc_l_w,
+                anc_r=anc_r_w,
+                member_tdev_indices=kept_tup,
+                is_single_full_tdev=is_single_full,
+                win_has_mh=bool(mh_w),
+                fallback_reason=fb_reason,
+                unambiguous_dels=tuple(losses),
+                non_preserved_ref_bp_ivs=tuple(losses),
+                matched_1to1_ranks=matched,
+            )
+
+    # An exact whole-array transition attains the upper bounds on graph
+    # coverage, retained bases and tandem span with a single block. Do
+    # this before suffix indexing, including units with internal repeats.
+    if m_w != n_w and n_w:
+        b_period = _extract_primitive_period(r_slice)
+        q_period = _extract_primitive_period(b_slice)
+        if b_period and q_period and b_period[0] == q_period[0]:
+            unit, kr = b_period
+            ka = q_period[1]
+            if min(kr, ka) > 1 or b_toks[: len(unit)] == q_toks[: len(unit)]:
+                unit_bp = _unit_bp_local(unit)
+                is_sv = abs(kr - ka) * unit_bp >= config.min_sv_len
+                obs = WindowCNVObservation(r_lo_w, r_hi_w, unit, unit_bp, kr, ka, is_sv)
+                return _SolvedContigWindow(
+                    anc_l=anc_l_w,
+                    anc_r=anc_r_w,
+                    member_tdev_indices=kept_tup,
+                    is_single_full_tdev=is_single_full,
+                    win_has_mh=bool(mh_w),
+                    fallback_reason=fb_reason,
+                    unambiguous_cnvs=(obs,) if is_sv else (),
+                    subthreshold_cnvs=() if is_sv else (obs,),
+                    non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),)
+                    if is_sv and ka < kr
+                    else (),
+                )
+
+    # Lyndon roots give base-maximal runs. For a whole-unit maximal
+    # interval, each possible start is in the first period of such a run.
+    # A simple aligned pair with private flanks has only one complete
+    # phase, so no competing rotation can improve its graph coverage.
+    b_runs = list(primitive_runs(b_toks))
+    q_runs = list(primitive_runs(q_toks))
+    single_phase = False
+    if len(b_runs) == len(q_runs) == 1:
+        bl, be, bp = b_runs[0]
+        ql, qe, qp = q_runs[0]
+        if (
+            bp == qp
+            and (be - bl) % bp == (qe - ql) % qp == 0
+            and b_toks[bl : bl + bp] == q_toks[ql : ql + qp]
+        ):
+            unit_ids = _slice_nids_str(r_slice[bl : bl + bp])
+            b_flank = _slice_nids_str(r_slice[:bl]) | _slice_nids_str(r_slice[be:])
+            q_flank = _slice_nids_str(b_slice[:ql]) | _slice_nids_str(b_slice[qe:])
+            single_phase = not (unit_ids & (b_flank | q_flank) or b_flank & q_flank)
+
+    # A non-simple period p can otherwise materialize p phase tuples
+    # of length p before the pair budget even sees a candidate. Refuse
+    # an incomplete index rather than selecting a phase by iteration order.
+    if not single_phase and sum(
+        p * min(p, end - start - 2 * p + 1)
+        for start, end, p in itertools.chain(b_runs, q_runs)
+    ) > max(262_144, 8 * (m_w + n_w)):
+        return _SolvedContigWindow(
+            anc_l=anc_l_w,
+            anc_r=anc_r_w,
+            member_tdev_indices=kept_tup,
+            is_single_full_tdev=is_single_full,
+            win_has_mh=bool(mh_w),
+            fallback_reason=f"{fb_reason}:phase_index_limit",
+            has_del_ambiguity=True,
+            non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),),
+            unmatched_ins_node_ids=tuple(sorted(_slice_nids_str(b_slice))),
+        )
+
+    Unit = tuple[tuple[str, str], ...]
+    Run = tuple[int, int, int, Unit, Unit]
 
     def _enumerate_maximal_k2_runs(
         toks: Sequence[tuple[str, str] | None],
-    ) -> list[
-        tuple[
-            int,
-            int,
-            int,
-            tuple[tuple[str, str], ...],
-            tuple[tuple[str, str], ...],
-        ]
-    ]:
-        """
-        Return all whole-unit maximal periodic runs `(s, e, copies >= 2, raw_u, can_u)`
-        in `toks`. Uses exact incremental KMP for `len(toks) <= 384` and linear bounded-period
-        scanning (`1 <= p <= 16` + whole-slice period) for larger mega-repeat slices.
-        """
-        n_t = len(toks)
-        if n_t < 2:
-            return []
-        can_cache: dict[
-            tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]
-        ] = {}
-        seen_runs: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
-        out_runs: list[
-            tuple[
-                int,
-                int,
-                int,
-                tuple[tuple[str, str], ...],
-                tuple[tuple[str, str], ...],
-            ]
-        ] = []
-
-        def _is_whole_unit_maximal(
-            s_i: int, e_i: int, raw_u: tuple[tuple[str, str], ...]
-        ) -> bool:
-            p_l = len(raw_u)
-            if s_i >= p_l and tuple(toks[s_i - p_l : s_i]) == raw_u:
-                return False
-            if e_i + p_l <= n_t and tuple(toks[e_i : e_i + p_l]) == raw_u:
-                return False
-            return True
-
-        def _try_record(
-            s_i: int,
-            e_i: int,
-            copies_i: int,
-            raw_u: tuple[tuple[str, str], ...],
-        ) -> None:
-            if copies_i < 2 or not _is_whole_unit_maximal(s_i, e_i, raw_u):
-                return
-            rk = (s_i, e_i, raw_u)
-            if rk in seen_runs:
-                return
-            seen_runs.add(rk)
-            can_u = can_cache.get(raw_u)
-            if can_u is None:
-                can_u = canonical_rotation(raw_u)
-                can_cache[raw_u] = can_u
-            out_runs.append((s_i, e_i, copies_i, raw_u, can_u))
-
-        if n_t <= 384:
-            for s_i in range(n_t):
-                if toks[s_i] is None:
-                    continue
-                max_l = 0
-                while s_i + max_l < n_t and toks[s_i + max_l] is not None:
-                    max_l += 1
-                if max_l < 2:
-                    continue
-                pi = [0] * max_l
-                k_p = 0
-                for off in range(1, max_l):
-                    tk = toks[s_i + off]
-                    while k_p > 0 and tk != toks[s_i + k_p]:
-                        k_p = pi[k_p - 1]
-                    if tk == toks[s_i + k_p]:
-                        k_p += 1
-                    pi[off] = k_p
-                    cur_l = off + 1
-                    per = cur_l - k_p
-                    if per < cur_l and cur_l % per == 0:
-                        raw_u = tuple(toks[s_i : s_i + per])  # type: ignore[arg-type]
-                        _try_record(s_i, s_i + cur_l, cur_l // per, raw_u)
-            return out_runs
-
-        # Large slice (> 384 steps): check whole-slice primitive period + bounded periods 1..16
-        if all(tk is not None for tk in toks):
-            p_whole = _extract_primitive_period(
-                r_slice if toks is b_toks else b_slice
+        runs: Sequence[tuple[int, int, int]],
+    ) -> Iterator[Run]:
+        for left, right, period in runs:
+            phase_count = (
+                1 if single_phase else min(period, right - left - 2 * period + 1)
             )
-            if p_whole is not None and p_whole[1] >= 2:
-                p_len_w = len(p_whole[0])
-                raw_w = tuple(toks[:p_len_w])  # type: ignore[arg-type]
-                _try_record(0, n_t, p_whole[1], raw_w)
+            for start in range(left, left + phase_count):
+                copies = (right - start) // period
+                # Partial steps are unique sentinels in primitive_runs.
+                raw = tuple(toks[start : start + period])
+                yield (
+                    start,
+                    start + copies * period,
+                    copies,
+                    raw,
+                    canonical_rotation(raw),
+                )
 
-        max_p_scan = min(16, n_t // 2)
-        for p_l in range(1, max_p_scan + 1):
-            s_i = 0
-            while s_i + 2 * p_l <= n_t:
-                if any(toks[s_i + d] is None for d in range(2 * p_l)):
-                    s_i += 1
-                    continue
-                cand_u = tuple(toks[s_i : s_i + p_l])  # type: ignore[arg-type]
-                if tuple(toks[s_i + p_l : s_i + 2 * p_l]) != cand_u:
-                    s_i += 1
-                    continue
-                if s_i >= p_l and tuple(toks[s_i - p_l : s_i]) == cand_u:
-                    s_i += 1
-                    continue
-                prim_u, sub_k = _primitive_unit_of_tuple(cand_u)
-                if sub_k > 1:
-                    s_i += 1
-                    continue
-                copies_i = 2
-                while (
-                    s_i + (copies_i + 1) * p_l <= n_t
-                    and tuple(
-                        toks[s_i + copies_i * p_l : s_i + (copies_i + 1) * p_l]
-                    )
-                    == cand_u
-                ):
-                    copies_i += 1
-                _try_record(s_i, s_i + copies_i * p_l, copies_i, cand_u)
-                s_i += copies_i * p_l - p_l + 1
-        return out_runs
-
-    b_k2_runs = _enumerate_maximal_k2_runs(b_toks)
-    q_k2_runs = _enumerate_maximal_k2_runs(q_toks)
+    b_k2_runs = list(_enumerate_maximal_k2_runs(b_toks, b_runs))
+    q_k2_runs = list(_enumerate_maximal_k2_runs(q_toks, q_runs))
 
     b_occs_by_can: dict[
         tuple[tuple[str, str], ...],
@@ -4545,90 +4527,126 @@ def _solve_window_fallback_on_slices(
         tuple[tuple[str, str], ...],
         list[tuple[int, int, int, tuple[tuple[str, str], ...]]],
     ] = collections.defaultdict(list)
-    b_seen_occ: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
     q_seen_occ: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
 
     for s_i, e_i, k_i, raw_u, can_u in b_k2_runs:
-        b_seen_occ.add((s_i, e_i, raw_u))
         b_occs_by_can[can_u].append((s_i, e_i, k_i, raw_u))
     for s_j, e_j, k_j, raw_u, can_u in q_k2_runs:
         q_seen_occ.add((s_j, e_j, raw_u))
         q_occs_by_can[can_u].append((s_j, e_j, k_j, raw_u))
 
-    # Add exact-phase k=1 reference-maximal occurrences for raw units that appear with k>=2 on Q
-    q_k2_raw_units = {(raw_u, can_u) for _, _, _, raw_u, can_u in q_k2_runs}
-    for raw_q_u, can_u in q_k2_raw_units:
-        p_l = len(raw_q_u)
-        if p_l > m_w:
-            continue
-        for s_i in range(0, m_w - p_l + 1):
-            if tuple(b_toks[s_i : s_i + p_l]) != raw_q_u:
-                continue
-            if s_i >= p_l and tuple(b_toks[s_i - p_l : s_i]) == raw_q_u:
-                continue
-            if s_i + 2 * p_l <= m_w and tuple(b_toks[s_i + p_l : s_i + 2 * p_l]) == raw_q_u:
-                continue
-            prim_u, sub_k = _primitive_unit_of_tuple(raw_q_u)
-            if sub_k > 1:
-                continue
-            if (s_i, s_i + p_l, raw_q_u) not in b_seen_occ:
-                b_seen_occ.add((s_i, s_i + p_l, raw_q_u))
-                b_occs_by_can[can_u].append((s_i, s_i + p_l, 1, raw_q_u))
+    # For a one-copy match the phase must be identical. Index starts
+    # once rather than scanning both slices for each distinct rotation.
+    def _single_copies(
+        toks: Sequence[tuple[str, str] | None], opposite_runs: Sequence[Run]
+    ) -> Iterator[tuple[int, int, Unit, Unit]]:
+        by_first = collections.defaultdict(list)
+        for pos, token in enumerate(toks):
+            by_first[token].append(pos)
+        for raw, unit in sorted({(r[3], r[4]) for r in opposite_runs}):
+            period = len(raw)
+            for start in by_first.get(raw[0], ()):
+                end = start + period
+                if end > len(toks) or tuple(toks[start:end]) != raw:
+                    continue
+                if start >= period and tuple(toks[start - period : start]) == raw:
+                    continue
+                if end + period <= len(toks) and tuple(toks[end : end + period]) == raw:
+                    continue
+                yield start, end, raw, unit
 
-    # Symmetrically add exact-phase k=1 occurrences on Q for raw units that appear with k>=2 on B
-    b_k2_raw_units = {(raw_u, can_u) for _, _, _, raw_u, can_u in b_k2_runs}
-    for raw_b_u, can_u in b_k2_raw_units:
-        p_l = len(raw_b_u)
-        if p_l > n_w:
-            continue
-        for s_j in range(0, n_w - p_l + 1):
-            if tuple(q_toks[s_j : s_j + p_l]) != raw_b_u:
-                continue
-            if s_j >= p_l and tuple(q_toks[s_j - p_l : s_j]) == raw_b_u:
-                continue
-            if s_j + 2 * p_l <= n_w and tuple(q_toks[s_j + p_l : s_j + 2 * p_l]) == raw_b_u:
-                continue
-            prim_u, sub_k = _primitive_unit_of_tuple(raw_b_u)
-            if sub_k > 1:
-                continue
-            if (s_j, s_j + p_l, raw_b_u) not in q_seen_occ:
-                q_seen_occ.add((s_j, s_j + p_l, raw_b_u))
-                q_occs_by_can[can_u].append((s_j, s_j + p_l, 1, raw_b_u))
+    if not single_phase:
+        for start, end, raw, unit in _single_copies(b_toks, q_k2_runs):
+            b_occs_by_can[unit].append((start, end, 1, raw))
+        for start, end, raw, unit in _single_copies(q_toks, b_k2_runs):
+            q_seen_occ.add((start, end, raw))
+            q_occs_by_can[unit].append((start, end, 1, raw))
 
-    # When >= 2 separate reference loci share `can_u` (e.g. `U_1 D U_2 -> U^130`), a single
-    # maximal Q run `U^130` may split copies across the separate B loci; add bounded prefix/suffix
-    # splits of Q runs so competing attributions tie cleanly in the macro-DAG.
-    for can_u, b_list in list(b_occs_by_can.items()):
-        if len(b_list) < 2 or can_u not in q_occs_by_can:
+    # Split a query run at copy boundaries supported by reference loci.  Include
+    # contiguous sums for internal loci and shifts for the net copy difference;
+    # the latter lets competing placements of an expansion/contraction tie.
+    max_unit_pairs = 4096
+    generation_budget = 65_536
+    split_generation_unknown: set[tuple[tuple[str, str], ...]] = set()
+
+    def _disjoint_count(occurrences: Sequence[tuple[int, int, int, Unit]]) -> int:
+        end = -1
+        count = 0
+        for start, stop, *_ in sorted(occurrences, key=lambda x: x[1]):
+            if start >= end:
+                count += 1
+                end = stop
+        return count
+
+    for can_u, b_list in b_occs_by_can.items():
+        query_runs = q_occs_by_can.get(can_u)
+        if len(b_list) < 2 or not query_runs:
             continue
-        max_other_k = min(
-            4, sum(x[2] for x in b_list) - min(x[2] for x in b_list)
-        )
+        # Overlapping rotations alone do not create a second locus.
+        b_loci = _disjoint_count(b_list)
+        if b_loci < 2:
+            continue
+        if len(b_list) ** 2 * len(query_runs) > max_unit_pairs:
+            split_generation_unknown.add(can_u)
+            continue
+        allow_internal = b_loci - _disjoint_count(query_runs) >= 2
+        counts = [x[2] for x in sorted(b_list)]
+        total = sum(counts)
         p_l = len(can_u)
-        extra_q: list[tuple[int, int, int, tuple[tuple[str, str], ...]]] = []
-        for s_j, e_j, k_j, raw_q_u in list(q_occs_by_can[can_u]):
+        extra_q = []
+        for s_j, e_j, k_j, raw_q_u in query_runs:
             if k_j < 2:
                 continue
-            for trim_k in range(1, min(k_j, max_other_k + 1)):
-                # Left-trimmed suffix & matching left prefix
-                ls_s, ls_e, ls_k = s_j + trim_k * p_l, e_j, k_j - trim_k
-                if (ls_s, ls_e, raw_q_u) not in q_seen_occ:
-                    q_seen_occ.add((ls_s, ls_e, raw_q_u))
-                    extra_q.append((ls_s, ls_e, ls_k, raw_q_u))
-                lp_s, lp_e, lp_k = s_j, s_j + trim_k * p_l, trim_k
-                if (lp_s, lp_e, raw_q_u) not in q_seen_occ:
-                    q_seen_occ.add((lp_s, lp_e, raw_q_u))
-                    extra_q.append((lp_s, lp_e, lp_k, raw_q_u))
-                # Right-trimmed prefix & matching right suffix
-                rp_s, rp_e, rp_k = s_j, e_j - trim_k * p_l, k_j - trim_k
-                if (rp_s, rp_e, raw_q_u) not in q_seen_occ:
-                    q_seen_occ.add((rp_s, rp_e, raw_q_u))
-                    extra_q.append((rp_s, rp_e, rp_k, raw_q_u))
-                rs_s, rs_e, rs_k = e_j - trim_k * p_l, e_j, trim_k
-                if (rs_s, rs_e, raw_q_u) not in q_seen_occ:
-                    q_seen_occ.add((rs_s, rs_e, raw_q_u))
-                    extra_q.append((rs_s, rs_e, rs_k, raw_q_u))
-        q_occs_by_can[can_u].extend(extra_q)
+            if len(counts) == 2 and len(query_runs) == 1:
+                # For a split at x, retained copies are min(a,x) +
+                # min(b,k-x). CNV membership changes at a and k-b.
+                # Between these breakpoints every score term is affine.
+                # Both ends of each piece witness all possible ties.
+                boundaries = {0, k_j}
+                for pivot in (0, counts[0], k_j - counts[1], k_j):
+                    boundaries.update(
+                        x for x in (pivot - 1, pivot, pivot + 1) if 0 < x < k_j
+                    )
+            else:
+                delta = k_j - total
+                # Enumerate short runs outright. For long runs bound the
+                # work on reference-supported cuts before allocating slices.
+                if k_j <= 2 * len(counts) + 2:
+                    boundaries = set(range(k_j + 1))
+                elif (abs(delta) + 1) * len(counts) ** 2 > max_unit_pairs:
+                    split_generation_unknown.add(can_u)
+                    break
+                else:
+                    boundaries = {0, 1, k_j - 1, k_j}
+                    for a in range(len(counts)):
+                        subtotal = 0
+                        for count in counts[a:]:
+                            subtotal += count
+                            for shift in range(min(0, delta), max(0, delta) + 1):
+                                value = subtotal + shift
+                                if 0 < value < k_j:
+                                    boundaries.update((value, k_j - value))
+            points = sorted(boundaries)
+            n_points = len(points)
+            pairs = (
+                n_points * (n_points - 1) // 2 - 1
+                if allow_internal
+                else 2 * (n_points - 2)
+            )
+            if (pairs + len(extra_q) + len(query_runs)) * len(b_list) > max_unit_pairs:
+                split_generation_unknown.add(can_u)
+                break
+            for idx, left in enumerate(points[:-1]):
+                ends = points[idx + 1 :] if allow_internal or left == 0 else (k_j,)
+                for right in ends:
+                    if left == 0 and right == k_j:
+                        continue
+                    qs, qe = s_j + left * p_l, s_j + right * p_l
+                    if (qs, qe, raw_q_u) not in q_seen_occ:
+                        q_seen_occ.add((qs, qe, raw_q_u))
+                        extra_q.append((qs, qe, right - left, raw_q_u))
+        if can_u not in split_generation_unknown:
+            query_runs.extend(extra_q)
 
     # Macro-edge tuple:
     # (i1, i2, j1, j2, kind["SV_CNV"|"SUB_CNV"|"EQUAL"|"STEP"], can_u, u_bp, k_ref, k_alt, base_sc_4)
@@ -4649,27 +4667,55 @@ def _solve_window_fallback_on_slices(
     step_overlaps: set[tuple[int, int, int, int]] = set()
     eq_diag_cells: set[tuple[int, int]] = set()
     multi_locus_single_step_pairs: set[tuple[int, int]] = set()
+    # Bound the Cartesian product before constructing any macro edges.
+    # Unbuilt products are unknown regions, not evidence for a particular path.
+    generation_unknown: list[tuple[int, int, int, int]] = []
+    generation_ambiguous: set[CNVLocusKey] = set()
 
-    for can_u, b_list in b_occs_by_can.items():
+    def _node_bounds(
+        tokens: Sequence[tuple[str, str] | None],
+    ) -> dict[str, tuple[int, int]]:
+        bounds: dict[str, tuple[int, int]] = {}
+        for pos, token in enumerate(tokens):
+            if token is not None:
+                nid = token[0]
+                bounds[nid] = (bounds.get(nid, (pos, pos))[0], pos)
+        return bounds
+
+    b_bounds = _node_bounds(b_toks)
+    q_bounds = _node_bounds(q_toks)
+    # Fund smaller independent products first, using the canonical unit
+    # as a deterministic tie breaker.
+    for can_u, b_list in sorted(
+        b_occs_by_can.items(),
+        key=lambda item: (len(item[1]) * len(q_occs_by_can.get(item[0], ())), item[0]),
+    ):
         q_list = q_occs_by_can.get(can_u)
         if not q_list:
             continue
+        pair_cost = len(b_list) * len(q_list)
+        if can_u in split_generation_unknown or pair_cost > min(
+            max_unit_pairs, generation_budget
+        ):
+            generation_ambiguous.update(
+                (r_lo_w + x[0], r_lo_w + x[1], can_u) for x in b_list
+            )
+            generation_unknown.append(
+                (
+                    min(x[0] for x in b_list),
+                    max(x[1] for x in b_list),
+                    min(x[0] for x in q_list),
+                    max(x[1] for x in q_list),
+                )
+            )
+            continue
+        generation_budget -= pair_cost
         u_bp = _unit_bp_local(can_u)
         unit_nids = {nid for nid, _ in can_u}
-        first_b_u = m_w
-        last_b_u = -1
-        for ii, tk_b in enumerate(b_toks):
-            if tk_b is not None and tk_b[0] in unit_nids:
-                if ii < first_b_u:
-                    first_b_u = ii
-                last_b_u = ii
-        first_q_u = n_w
-        last_q_u = -1
-        for jj, tk_q in enumerate(q_toks):
-            if tk_q is not None and tk_q[0] in unit_nids:
-                if jj < first_q_u:
-                    first_q_u = jj
-                last_q_u = jj
+        first_b_u = min(b_bounds[nid][0] for nid in unit_nids)
+        last_b_u = max(b_bounds[nid][1] for nid in unit_nids)
+        first_q_u = min(q_bounds[nid][0] for nid in unit_nids)
+        last_q_u = max(q_bounds[nid][1] for nid in unit_nids)
 
         for i1, i2, k_ref, raw_b in b_list:
             b_has_left = first_b_u < i1
@@ -5364,6 +5410,39 @@ def _solve_window_fallback_on_slices(
             unm_nids_c,
         )
 
+    if generation_unknown:
+        # Partition the combined rectangles at cuts ordered on BOTH axes.
+        # This closes unknown regions transitively over all competitors
+        # in one sorted sweep, including edges crossing a rejected edge.
+        boxes = [(e[:4], e) for e in macro_edges]
+        boxes.extend((bounds, None) for bounds in generation_unknown)
+        boxes.sort(key=lambda item: item[0])
+        suffix_q = [n_w] * (len(boxes) + 1)
+        for idx in range(len(boxes) - 1, -1, -1):
+            suffix_q[idx] = min(suffix_q[idx + 1], boxes[idx][0][2])
+        macro_edges = []
+        end_b = end_q = 0
+        block: list[MacroEdge] = []
+        unknown = False
+        for idx, ((_, i2, _, j2), edge) in enumerate(boxes):
+            end_b, end_q = max(end_b, i2), max(end_q, j2)
+            if edge is None:
+                unknown = True
+            else:
+                block.append(edge)
+            if idx + 1 < len(boxes) and (
+                end_b > boxes[idx + 1][0][0] or end_q > suffix_q[idx + 1]
+            ):
+                continue
+            if unknown:
+                generation_ambiguous.update(
+                    (r_lo_w + e[0], r_lo_w + e[1], e[5])
+                    for e in block if e[4] in ("SV_CNV", "SUB_CNV")
+                )
+            else:
+                macro_edges.extend(block)
+            block = []
+            unknown = False
     macro_edges.sort(key=lambda e: (e[0], e[1], e[2], e[3]))
     max_macro_edges = 512
     max_macro_paths = 64
@@ -5629,12 +5708,16 @@ def _solve_window_fallback_on_slices(
             for parts in chain_parts
         ]
 
+    if generation_unknown:
+        complete_macro = False
+        extra_ambig_cnvs.update(generation_ambiguous)
+
     # Aggregate projections across all optimal chains by exact intersection / union
     per_c_cnvs: list[dict[CNVLocusKey, WindowCNVObservation]] = []
     per_c_dels: list[tuple[tuple[int, int], ...]] = []
     per_c_eq: list[set[tuple[int, int, tuple[tuple[str, str], ...], int]]] = []
     per_c_mr: list[set[int]] = []
-    any_del_amb = False
+    any_del_amb = bool(generation_unknown)
     all_loss_ivs: list[tuple[int, int]] = [] if complete_macro else [(ref_s_w, ref_e_w)]
     all_loss_ivs.extend(
         (
@@ -9490,9 +9573,6 @@ def run_chromosome_pipeline(
     matched_win_ranks_by_contig: dict[int, set[int]] = collections.defaultdict(
         set
     )
-    ambig_del_spans_by_contig: dict[int, list[tuple[int, int]]] = (
-        collections.defaultdict(list)
-    )
 
     def _enclosing_ref_step_span(
         d_lo: int, d_hi: int, abs_s: int, abs_e: int
@@ -9600,13 +9680,6 @@ def run_chromosome_pipeline(
                     c_idx_sw,
                     hap_sw,
                     sw.win_has_mh or ca_sw.lis_multi_hit,
-                )
-            if sw.has_del_ambiguity:
-                ambig_del_spans_by_contig[c_idx_sw].append(
-                    (
-                        graph.ref_step_ranges[sw.anc_l][1],
-                        graph.ref_step_ranges[sw.anc_r][0],
-                    )
                 )
 
     # 6c. Terminal normal groups G(a, b): DUP_TRA, CNV, DEL, and INS
@@ -10215,7 +10288,8 @@ def run_chromosome_pipeline(
 
     # (6d-2) Unified chromosome-wide DEL event emission & genotyping
     # (runs after all CNV contractions from both DAG and fallback backends have been
-    # recorded into `non_preserved_bp_by_contig`)
+    # recorded into `non_preserved_bp_by_contig`). This union includes losses
+    # from all optimal projections; incomplete fallback marks the whole window.
     for (d_ref_s, d_ref_e), d_loc in sorted(aggregated_del_loci.items()):
         d_len = d_ref_e - d_ref_s
         want_da = max(0, d_loc.anc_lo)
@@ -10226,11 +10300,6 @@ def run_chromosome_pipeline(
                 if ca.contig_idx in d_loc.carrier_contigs:
                     del_calls[hap_id].append("1")
                 elif any(
-                    max(d_ref_s, as0) < min(d_ref_e, ae0)
-                    for as0, ae0 in ambig_del_spans_by_contig.get(
-                        ca.contig_idx, ()
-                    )
-                ) or any(
                     max(d_ref_s, ns0) < min(d_ref_e, ne0)
                     for ns0, ne0 in non_preserved_bp_by_contig.get(
                         ca.contig_idx, ()

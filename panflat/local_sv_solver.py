@@ -2486,9 +2486,6 @@ def run_shadow_comparison_on_graph(
     del_outer_anchors_by_iv: dict[tuple[int, int], list[tuple[int, int]]] = (
         collections.defaultdict(list)
     )
-    ambig_del_spans_by_contig: dict[int, list[tuple[int, int]]] = (
-        collections.defaultdict(list)
-    )
     non_preserved_bp_by_contig: dict[int, list[tuple[int, int]]] = (
         collections.defaultdict(list)
     )
@@ -2582,10 +2579,6 @@ def run_shadow_comparison_on_graph(
                 for ds, de in res.unambiguous_dels:
                     del_carriers_by_iv[(ds, de)].add(f_idx)
                     del_outer_anchors_by_iv[(ds, de)].append((w.anc_l, w.anc_r))
-                if res.has_del_ambiguity:
-                    ambig_del_spans_by_contig[f_idx].append(
-                        (ref_bp_off, graph.ref_step_ranges[w.anc_r][0])
-                    )
 
             telemetries.append(
                 WindowTelemetry(
@@ -2749,6 +2742,8 @@ def run_shadow_comparison_on_graph(
     ref_step_ends = [rng[1] for rng in graph.ref_step_ranges]
     ref_step_starts = [rng[0] for rng in graph.ref_step_ranges]
 
+    # The non-preserved union covers all optimal projections. Unsolved windows
+    # remain guarded separately by fallback_ref_spans_by_contig.
     # Resolve multi-sample shadow DEL events
     shadow_dels: list[ShadowDELEventSummary] = []
     for (ds, de), carrier_cids in sorted(del_carriers_by_iv.items()):
@@ -2768,11 +2763,6 @@ def run_shadow_comparison_on_graph(
                 if ca.contig_idx in carrier_cids:
                     d_calls[hap_id].append("1")
                 elif any(
-                    max(ds, as0) < min(de, ae0)
-                    for as0, ae0 in ambig_del_spans_by_contig.get(
-                        ca.contig_idx, ()
-                    )
-                ) or any(
                     max(ds, ns0) < min(de, ne0)
                     for ns0, ne0 in non_preserved_bp_by_contig.get(
                         ca.contig_idx, ()
