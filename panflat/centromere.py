@@ -48,6 +48,7 @@ from panflat.repeat_guard import (
     REF_SUB_BLOCK_SIZE,
     REF_SUB_MIN_ALIGNED_RATIO,
     REF_SUB_MIN_IDENTITY,
+    _make_short_mappy_aligner,
     _repeat_mask_intervals_cached,
     check_similarity_merge,
     complement_intervals,
@@ -529,6 +530,33 @@ def partition_fragments_by_centromere(
             ):
                 inner_steps = graph.ref_fragment.steps[r_inner_start:r_inner_end]
                 inner_prov = graph.ref_fragment.provenance[r_inner_start:r_inner_end]
+                if inner_prov:
+                    ref_src_start, ref_src_end = _prov_min_start_max_end(inner_prov)
+                    ref_src_strand: Literal["+", "-"] = inner_prov[0].src_strand
+                elif u_ref_step is not None:
+                    u_p_ref = graph.ref_fragment.provenance[u_ref_step]
+                    boundary_ref = (
+                        u_p_ref.src_end
+                        if u_p_ref.src_strand == "+"
+                        else u_p_ref.src_start
+                    )
+                    ref_src_start = boundary_ref
+                    ref_src_end = boundary_ref
+                    ref_src_strand = u_p_ref.src_strand
+                elif v_ref_step is not None:
+                    v_p_ref = graph.ref_fragment.provenance[v_ref_step]
+                    boundary_ref = (
+                        v_p_ref.src_start
+                        if v_p_ref.src_strand == "+"
+                        else v_p_ref.src_end
+                    )
+                    ref_src_start = boundary_ref
+                    ref_src_end = boundary_ref
+                    ref_src_strand = v_p_ref.src_strand
+                else:
+                    ref_src_start = graph.ref_fragment.base_offset + reg.ref_start
+                    ref_src_end = graph.ref_fragment.base_offset + reg.ref_end
+                    ref_src_strand = "+"
                 ratio = (
                     (l_ref / l_ref)
                     if (ref_status == "complete" and l_ref > 0)
@@ -545,9 +573,9 @@ def partition_fragments_by_centromere(
                     inner_steps=inner_steps,
                     inner_provenance=inner_prov,
                     src_path=graph.ref_fragment.src_path,
-                    src_start=reg.ref_start,
-                    src_end=reg.ref_end,
-                    src_strand="+",
+                    src_start=ref_src_start,
+                    src_end=ref_src_end,
+                    src_strand=ref_src_strand,
                     l_ref=l_ref,
                     l_path=l_ref,
                     length_ratio=ratio,
@@ -1138,6 +1166,7 @@ class _IslandCluster:
     member_haps: set[str]
     member_candidates: list[_AcceptedIslandCandidate]
     aligner: Any | None = None
+    short_aligner: Any | None = None
 
 
 @dataclass(slots=True)
@@ -2291,6 +2320,14 @@ def process_centromere_regions(
                 )
             )
 
+            def _make_cen_short_getter(cl_obj: _IslandCluster) -> Any:
+                def _get() -> Any:
+                    if cl_obj.short_aligner is None:
+                        cl_obj.short_aligner = _make_short_mappy_aligner(cl_obj.rep_seq)
+                    return cl_obj.short_aligner
+
+                return _get
+
             clusters: list[_IslandCluster] = []
             for seq_str, exemplar, cands in unique_groups:
                 merged_into: _IslandCluster | None = None
@@ -2307,6 +2344,8 @@ def process_centromere_regions(
                         cluster_id=config.cluster_id,
                         cluster_win_id=config.cluster_win_id,
                         aligner=cl.aligner,
+                        cluster_cov=config.cluster_cov,
+                        short_aligner=_make_cen_short_getter(cl),
                     ):
                         merged_into = cl
                         break

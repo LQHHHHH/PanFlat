@@ -78,8 +78,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--cluster-cov",
         type=float,
-        default=0.90,
-        help="Optional cluster coverage parameter (default: 0.90)",
+        default=None,
+        help="Optional minimum query coverage threshold (M + X) / len(S) for clustering (default: unset)",
     )
     p_build.add_argument(
         "--cluster-win-id",
@@ -229,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.subcommand == "build":
-            if not (0.0 < args.cluster_cov <= 1.0):
+            if args.cluster_cov is not None and not (0.0 < args.cluster_cov <= 1.0):
                 raise CLIArgumentError(
                     f"--cluster-cov must be in (0.0, 1.0], got {args.cluster_cov}"
                 )
@@ -255,6 +255,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_jump=int(args.max_jump),
                 cluster_id=float(args.cluster_id),
                 cluster_win_id=float(args.cluster_win_id),
+                cluster_cov=(
+                    float(args.cluster_cov)
+                    if args.cluster_cov is not None
+                    else None
+                ),
                 sec_backbone=args.sec_backbone,
                 max_copy=int(args.max_copy),
                 spacer_n=int(args.spacer_n),

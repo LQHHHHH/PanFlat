@@ -22,7 +22,7 @@ import sys
 from typing import Any, Mapping, Sequence
 
 
-PROJECT_ROOT = Path("/home/antigravity/LQHHHHH/PanFlat")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 _COMPLEMENT_TABLE = str.maketrans(
     "ACGTRYKMSWBDHVNacgtrykmswbdhvn",

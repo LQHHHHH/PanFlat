@@ -423,6 +423,7 @@ class BuildConfig:
     dedup_id: float = 0.90
     centromere_mode_explicit: bool = False
     centromere_min_island_explicit: bool = False
+    cluster_cov: float | None = None
 
     @property
     def effective_centromere_mode(self) -> Literal["off", "bypass", "extract-islands"]:

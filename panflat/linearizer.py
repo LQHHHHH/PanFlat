@@ -21,12 +21,13 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 import contextlib
 from dataclasses import dataclass, field, replace
 import gc
+import itertools
 import multiprocessing
 import os
 import sys
 import threading
 import time
-from typing import AbstractSet, Any, Iterator, Literal, Mapping, Sequence
+from typing import AbstractSet, Any, Iterable, Iterator, Literal, Mapping, Sequence
 
 import mappy
 import numpy as np
@@ -42,6 +43,14 @@ from panflat.gfa_io import (
     revcomp,
     spell_steps,
     validate_build_config,
+)
+from panflat.local_sv_solver import (
+    CNVLocusKey,
+    ShadowSolverConfig,
+    WindowCNVObservation,
+    WindowProblem,
+    _find_rotation_shift,
+    solve_window_dag,
 )
 from panflat.models import (
     BuildConfig,
@@ -72,7 +81,7 @@ from panflat.models import (
     is_compact_nid_str,
 )
 from panflat.normalizer import (
-    _extract_full_period,
+    _extract_primitive_period,
     _get_lazy_backbone_anchor_arrays,
     _step_boundary_contiguous,
     build_backbone_anchor_map,
@@ -97,12 +106,17 @@ from panflat.repeat_guard import (
     REPEAT_WINDOW_SIZE,
     REPEAT_WINDOW_STEP,
     _check_similarity_merge_with_span,
+    _covered_ref_and_query_intervals_1to1,
+    _make_short_mappy_aligner,
     _repeat_mask_intervals_cached,
     check_similarity_merge,
     complement_intervals,
+    covered_ref_intervals_from_branch,
     merge_contiguous_provenance,
+    merge_intervals,
     repeat_mask_intervals,
     slice_candidate_by_intervals,
+    subtract_intervals,
     subtract_reference_intervals_mappy,
 )
 
@@ -340,15 +354,822 @@ def _shares_canonical_tandem_unit(
             return False
         if int(r_cnt.max()) < 2 and int(a_cnt.max()) < 2:
             return False
-    p_ref = _extract_full_period(ref_steps)
+    p_ref = _extract_primitive_period(ref_steps)
     if p_ref is None:
         return False
-    p_alt = _extract_full_period(alt_steps)
+    p_alt = _extract_primitive_period(alt_steps)
     if p_alt is None:
         return False
     u_ref, k_ref = p_ref
     u_alt, k_alt = p_alt
     return u_ref == u_alt and (k_ref >= 2 or k_alt >= 2)
+
+
+_WLCS_PAIR_BUDGET = 200_000
+_WLCS_RLE_CELL_BUDGET = 200_000
+_WLCS_RLE_WALK_BUDGET = 400_000
+
+
+def _fenwick_wlcs_pairs(
+    sub_b: Sequence[int],
+    sub_br: Sequence[int],
+    b_keys: Sequence[Any],
+    br_keys: Sequence[Any],
+    b_lens: Sequence[int],
+) -> list[tuple[int, int]]:
+    """Exact maximum-weight ordered LCS via sparse Fenwick tree. Returns strictly increasing `(i, j)` pairs."""
+    n_rem_br = len(sub_br)
+    if not sub_b or n_rem_br == 0:
+        return []
+    br_pos_by_key: dict[Any, list[int]] = collections.defaultdict(list)
+    for pos_j, j in enumerate(sub_br):
+        br_pos_by_key[br_keys[j]].append(pos_j)
+
+    bit_w = [0] * (n_rem_br + 1)
+    bit_id = [-1] * (n_rem_br + 1)
+    node_i: list[int] = []
+    node_j: list[int] = []
+    node_prev: list[int] = []
+    global_best_w = 0
+    global_best_id = -1
+
+    for i in sub_b:
+        j_positions = br_pos_by_key.get(b_keys[i])
+        if not j_positions:
+            continue
+        w_i = b_lens[i]
+        for pos_j in reversed(j_positions):
+            best_w = 0
+            best_prev = -1
+            q_idx = pos_j
+            while q_idx > 0:
+                bw = bit_w[q_idx]
+                bid = bit_id[q_idx]
+                if bw > best_w or (
+                    bw == best_w
+                    and bw > 0
+                    and bid != -1
+                    and (
+                        best_prev == -1
+                        or (node_i[bid], node_j[bid])
+                        < (node_i[best_prev], node_j[best_prev])
+                    )
+                ):
+                    best_w = bw
+                    best_prev = bid
+                q_idx -= q_idx & -q_idx
+            cand_w = best_w + w_i
+            cur_j = sub_br[pos_j]
+            nid = len(node_i)
+            node_i.append(i)
+            node_j.append(cur_j)
+            node_prev.append(best_prev)
+            if cand_w > global_best_w or (
+                cand_w == global_best_w
+                and global_best_id != -1
+                and (i, cur_j)
+                < (node_i[global_best_id], node_j[global_best_id])
+            ):
+                global_best_w = cand_w
+                global_best_id = nid
+            u_idx = pos_j + 1
+            while u_idx <= n_rem_br:
+                uw = bit_w[u_idx]
+                uid = bit_id[u_idx]
+                if cand_w > uw or (
+                    cand_w == uw
+                    and (
+                        uid == -1
+                        or (i, cur_j) < (node_i[uid], node_j[uid])
+                    )
+                ):
+                    bit_w[u_idx] = cand_w
+                    bit_id[u_idx] = nid
+                u_idx += u_idx & -u_idx
+
+    pairs_rev: list[tuple[int, int]] = []
+    cur_id = global_best_id
+    while cur_id != -1:
+        pairs_rev.append((node_i[cur_id], node_j[cur_id]))
+        cur_id = node_prev[cur_id]
+    pairs_rev.reverse()
+    return pairs_rev
+
+
+def _rle_wlcs_pairs(
+    sub_b: Sequence[int],
+    sub_br: Sequence[int],
+    b_keys: Sequence[Any],
+    br_keys: Sequence[Any],
+    b_lens: Sequence[int],
+) -> list[tuple[int, int]] | None:
+    """
+    Exact run-length-encoded maximum-weight ordered LCS.
+    Compresses consecutive identical step keys into runs so homopolymers /
+    tandem repeats of arbitrary length solve in O(#runs^2) while still allowing
+    a single run on one side to match across multiple split runs on the other.
+    Returns `None` if run-level work exceeds budget.
+    """
+    runs_b: list[tuple[Any, list[int], int]] = []
+    for i in sub_b:
+        kb = b_keys[i]
+        if runs_b and runs_b[-1][0] == kb:
+            runs_b[-1][1].append(i)
+        else:
+            runs_b.append((kb, [i], b_lens[i]))
+
+    runs_br: list[tuple[Any, list[int]]] = []
+    for j in sub_br:
+        kbr = br_keys[j]
+        if runs_br and runs_br[-1][0] == kbr:
+            runs_br[-1][1].append(j)
+        else:
+            runs_br.append((kbr, [j]))
+
+    p = len(runs_b)
+    q = len(runs_br)
+    if p * q > _WLCS_RLE_CELL_BUDGET:
+        return None
+
+    run_cnt_b: dict[Any, int] = collections.defaultdict(int)
+    prev_b = [-1] * p
+    last_b: dict[Any, int] = {}
+    for idx_r, (rk, _, _) in enumerate(runs_b):
+        run_cnt_b[rk] += 1
+        prev_b[idx_r] = last_b.get(rk, -1)
+        last_b[rk] = idx_r
+
+    run_cnt_br: dict[Any, int] = collections.defaultdict(int)
+    prev_br = [-1] * q
+    last_br: dict[Any, int] = {}
+    for idx_r, (rk, _) in enumerate(runs_br):
+        run_cnt_br[rk] += 1
+        prev_br[idx_r] = last_br.get(rk, -1)
+        last_br[rk] = idx_r
+
+    walk_work = 0
+    for rk, cb in run_cnt_b.items():
+        cbr = run_cnt_br.get(rk, 0)
+        if cbr > 0:
+            walk_work += cb * cbr * (cb + cbr)
+            if walk_work > _WLCS_RLE_WALK_BUDGET:
+                return None
+
+    dp: list[list[int]] = [[0] * (q + 1) for _ in range(p + 1)]
+    bt: list[list[Any]] = [[0] * (q + 1) for _ in range(p + 1)]
+
+    for i in range(1, p + 1):
+        key_a, idxs_a, w_a = runs_b[i - 1]
+        cnt_a0 = len(idxs_a)
+        dp_i = dp[i]
+        dp_prev = dp[i - 1]
+        bt_i = bt[i]
+        for j in range(1, q + 1):
+            best = dp_prev[j]
+            choice: Any = 0
+            left_v = dp_i[j - 1]
+            if left_v > best:
+                best = left_v
+                choice = 1
+            key_b, idxs_b = runs_br[j - 1]
+            if key_b == key_a:
+                u = i - 1
+                v = j - 1
+                rem_a = cnt_a0
+                rem_b = len(idxs_b)
+                acc = 0
+                while u >= 0 and v >= 0:
+                    if rem_a < rem_b:
+                        acc += rem_a
+                        cand = dp[u][v] + acc * w_a
+                        if cand > best:
+                            best = cand
+                            choice = (u, v, acc)
+                        rem_b -= rem_a
+                        u = prev_b[u]
+                        if u >= 0:
+                            rem_a = len(runs_b[u][1])
+                    elif rem_b < rem_a:
+                        acc += rem_b
+                        cand = dp[u][v] + acc * w_a
+                        if cand > best:
+                            best = cand
+                            choice = (u, v, acc)
+                        rem_a -= rem_b
+                        v = prev_br[v]
+                        if v >= 0:
+                            rem_b = len(runs_br[v][1])
+                    else:
+                        acc += rem_a
+                        cand = dp[u][v] + acc * w_a
+                        if cand > best:
+                            best = cand
+                            choice = (u, v, acc)
+                        u = prev_b[u]
+                        v = prev_br[v]
+                        if u >= 0:
+                            rem_a = len(runs_b[u][1])
+                        if v >= 0:
+                            rem_b = len(runs_br[v][1])
+            dp_i[j] = best
+            bt_i[j] = choice
+
+    pairs_rev: list[tuple[int, int]] = []
+    i = p
+    j = q
+    while i > 0 and j > 0:
+        ch = bt[i][j]
+        if ch == 0:
+            i -= 1
+        elif ch == 1:
+            j -= 1
+        else:
+            u, v, acc = ch
+            need_a = acc
+            matched_a_rev: list[int] = []
+            u_cur = i - 1
+            while u_cur >= u and need_a > 0:
+                idxs_u = runs_b[u_cur][1]
+                take = min(need_a, len(idxs_u))
+                for t_idx in range(len(idxs_u) - 1, len(idxs_u) - 1 - take, -1):
+                    matched_a_rev.append(idxs_u[t_idx])
+                need_a -= take
+                u_cur = prev_b[u_cur]
+
+            need_b = acc
+            matched_b_rev: list[int] = []
+            v_cur = j - 1
+            while v_cur >= v and need_b > 0:
+                idxs_v = runs_br[v_cur][1]
+                take = min(need_b, len(idxs_v))
+                for t_idx in range(len(idxs_v) - 1, len(idxs_v) - 1 - take, -1):
+                    matched_b_rev.append(idxs_v[t_idx])
+                need_b -= take
+                v_cur = prev_br[v_cur]
+
+            pairs_rev.extend(zip(matched_a_rev, matched_b_rev))
+            i = u
+            j = v
+
+    pairs_rev.reverse()
+    return pairs_rev
+
+
+def _greedy_monotonic_wlcs_single_pass(
+    sub_b: Sequence[int],
+    sub_br: Sequence[int],
+    b_keys: Sequence[Any],
+    br_keys: Sequence[Any],
+    b_lens: Sequence[int],
+    w_by_key: Mapping[Any, int],
+) -> list[tuple[int, int]]:
+    """Single-direction strictly monotonic lookahead alignment in O((n+m) log(n+m))."""
+    n = len(sub_b)
+    m = len(sub_br)
+    if n == 0 or m == 0:
+        return []
+
+    b_pos_by_key: dict[Any, list[int]] = collections.defaultdict(list)
+    pref_b = [0] * (n + 1)
+    for pi, i in enumerate(sub_b):
+        kb = b_keys[i]
+        b_pos_by_key[kb].append(pi)
+        pref_b[pi + 1] = pref_b[pi] + b_lens[i]
+
+    br_pos_by_key: dict[Any, list[int]] = collections.defaultdict(list)
+    pref_br = [0] * (m + 1)
+    for pj, j in enumerate(sub_br):
+        kbr = br_keys[j]
+        br_pos_by_key[kbr].append(pj)
+        pref_br[pj + 1] = pref_br[pj] + w_by_key.get(kbr, 0)
+
+    matched: list[tuple[int, int]] = []
+    pi = 0
+    pj = 0
+    while pi < n and pj < m:
+        i = sub_b[pi]
+        j = sub_br[pj]
+        kb = b_keys[i]
+        kbr = br_keys[j]
+        if kb == kbr:
+            matched.append((i, j))
+            pi += 1
+            pj += 1
+            continue
+
+        b_list = b_pos_by_key.get(kbr)
+        pi2 = -1
+        if b_list:
+            b_idx = bisect.bisect_right(b_list, pi)
+            if b_idx < len(b_list):
+                pi2 = b_list[b_idx]
+
+        br_list = br_pos_by_key.get(kb)
+        pj2 = -1
+        if br_list:
+            br_idx = bisect.bisect_right(br_list, pj)
+            if br_idx < len(br_list):
+                pj2 = br_list[br_idx]
+
+        if pi2 == -1 and pj2 == -1:
+            pi += 1
+            pj += 1
+        elif pj2 == -1:
+            pi = pi2
+        elif pi2 == -1:
+            pj = pj2
+        else:
+            skip_b = pref_b[pi2] - pref_b[pi]
+            skip_br = pref_br[pj2] - pref_br[pj]
+            gain_b = 0
+            step_l = 0
+            while (
+                step_l < 64
+                and pi2 + step_l < n
+                and pj + step_l < m
+                and b_keys[sub_b[pi2 + step_l]] == br_keys[sub_br[pj + step_l]]
+            ):
+                gain_b += b_lens[sub_b[pi2 + step_l]]
+                step_l += 1
+
+            gain_br = 0
+            step_l = 0
+            while (
+                step_l < 64
+                and pi + step_l < n
+                and pj2 + step_l < m
+                and b_keys[sub_b[pi + step_l]] == br_keys[sub_br[pj2 + step_l]]
+            ):
+                gain_br += b_lens[sub_b[pi + step_l]]
+                step_l += 1
+
+            if (gain_b - skip_b, -skip_b) >= (gain_br - skip_br, -skip_br):
+                pi = pi2
+            else:
+                pj = pj2
+
+    return matched
+
+
+def _greedy_monotonic_wlcs_pairs(
+    sub_b: Sequence[int],
+    sub_br: Sequence[int],
+    b_keys: Sequence[Any],
+    br_keys: Sequence[Any],
+    b_lens: Sequence[int],
+) -> list[tuple[int, int]]:
+    """Bidirectional strictly monotonic lookahead alignment, keeping higher matched weight."""
+    if not sub_b or not sub_br:
+        return []
+    b_key_set = {b_keys[i] for i in sub_b}
+    br_key_set = {br_keys[j] for j in sub_br}
+    common_keys = b_key_set & br_key_set
+    if not common_keys:
+        return []
+    if len(common_keys) < len(b_key_set):
+        sub_b = [i for i in sub_b if b_keys[i] in common_keys]
+    if len(common_keys) < len(br_key_set):
+        sub_br = [j for j in sub_br if br_keys[j] in common_keys]
+
+    w_by_key: dict[Any, int] = {}
+    for i in sub_b:
+        kb = b_keys[i]
+        if kb not in w_by_key:
+            w_by_key[kb] = b_lens[i]
+
+    fwd = _greedy_monotonic_wlcs_single_pass(
+        sub_b, sub_br, b_keys, br_keys, b_lens, w_by_key
+    )
+    fwd_w = sum(b_lens[i] for i, _ in fwd)
+
+    rev_raw = _greedy_monotonic_wlcs_single_pass(
+        list(reversed(sub_b)),
+        list(reversed(sub_br)),
+        b_keys,
+        br_keys,
+        b_lens,
+        w_by_key,
+    )
+    rev_w = sum(b_lens[i] for i, _ in rev_raw)
+    if rev_w > fwd_w:
+        rev_raw.reverse()
+        return rev_raw
+    return fwd
+
+
+def _ordered_wlcs_pairs(
+    sub_b: Sequence[int],
+    sub_br: Sequence[int],
+    b_keys: Sequence[Any],
+    br_keys: Sequence[Any],
+    b_lens: Sequence[int],
+    *,
+    max_split_depth: int = 4,
+    disable_greedy_trim: bool = False,
+) -> list[tuple[int, int]]:
+    """
+    Compute a strictly order-preserving 1-to-1 matching (`i_0 < i_1 < ...` and
+    `j_0 < j_1 < ...`) between `sub_b` and `sub_br`:
+      1. O(n + m) two-pointer + reference-count prefix/suffix trimming and
+         single-sided key elimination to exact fixed point.
+      2. Exact Fenwick-tree WLCS when candidate pairs <= `_WLCS_PAIR_BUDGET`.
+      3. Exact RLE-WLCS when run-compressed work is within budget.
+      4. High-repeat fallback comparing rare-key anchor divide-and-conquer
+         against bidirectional strictly-monotonic lookahead by total weight.
+    """
+    n_b = len(sub_b)
+    n_br = len(sub_br)
+    if n_b == 0 or n_br == 0:
+        return []
+
+    cnt_b: dict[Any, int] = collections.defaultdict(int)
+    for i in sub_b:
+        cnt_b[b_keys[i]] += 1
+    cnt_br: dict[Any, int] = collections.defaultdict(int)
+    for j in sub_br:
+        cnt_br[br_keys[j]] += 1
+
+    pref_pairs: list[tuple[int, int]] = []
+    suff_pairs_rev: list[tuple[int, int]] = []
+    lo_b = 0
+    hi_b = n_b
+    lo_br = 0
+    hi_br = n_br
+
+    allow_trim = not (
+        disable_greedy_trim and n_b * n_br <= _WLCS_PAIR_BUDGET
+    )
+    while allow_trim and lo_b < hi_b and lo_br < hi_br:
+        progressed = False
+        while lo_b < hi_b and cnt_br.get(b_keys[sub_b[lo_b]], 0) == 0:
+            cnt_b[b_keys[sub_b[lo_b]]] -= 1
+            lo_b += 1
+            progressed = True
+        while lo_br < hi_br and cnt_b.get(br_keys[sub_br[lo_br]], 0) == 0:
+            cnt_br[br_keys[sub_br[lo_br]]] -= 1
+            lo_br += 1
+            progressed = True
+        while (
+            lo_b < hi_b
+            and lo_br < hi_br
+            and b_keys[sub_b[lo_b]] == br_keys[sub_br[lo_br]]
+        ):
+            k_m = b_keys[sub_b[lo_b]]
+            pref_pairs.append((sub_b[lo_b], sub_br[lo_br]))
+            cnt_b[k_m] -= 1
+            cnt_br[k_m] -= 1
+            lo_b += 1
+            lo_br += 1
+            progressed = True
+
+        while lo_b < hi_b and cnt_br.get(b_keys[sub_b[hi_b - 1]], 0) == 0:
+            cnt_b[b_keys[sub_b[hi_b - 1]]] -= 1
+            hi_b -= 1
+            progressed = True
+        while lo_br < hi_br and cnt_b.get(br_keys[sub_br[hi_br - 1]], 0) == 0:
+            cnt_br[br_keys[sub_br[hi_br - 1]]] -= 1
+            hi_br -= 1
+            progressed = True
+        while (
+            lo_b < hi_b
+            and lo_br < hi_br
+            and b_keys[sub_b[hi_b - 1]] == br_keys[sub_br[hi_br - 1]]
+        ):
+            k_m = b_keys[sub_b[hi_b - 1]]
+            suff_pairs_rev.append((sub_b[hi_b - 1], sub_br[hi_br - 1]))
+            cnt_b[k_m] -= 1
+            cnt_br[k_m] -= 1
+            hi_b -= 1
+            hi_br -= 1
+            progressed = True
+
+        if not progressed:
+            break
+
+    suff_pairs_rev.reverse()
+    if lo_b >= hi_b or lo_br >= hi_br:
+        return pref_pairs + suff_pairs_rev
+
+    mid_b = [
+        sub_b[p]
+        for p in range(lo_b, hi_b)
+        if cnt_br.get(b_keys[sub_b[p]], 0) > 0
+    ]
+    mid_br = [
+        sub_br[q]
+        for q in range(lo_br, hi_br)
+        if cnt_b.get(br_keys[sub_br[q]], 0) > 0
+    ]
+    if not mid_b or not mid_br:
+        return pref_pairs + suff_pairs_rev
+
+    total_pairs = sum(
+        cb * cnt_br.get(k, 0) for k, cb in cnt_b.items() if cb > 0
+    )
+    if total_pairs == 0:
+        return pref_pairs + suff_pairs_rev
+
+    if total_pairs <= _WLCS_PAIR_BUDGET:
+        mid_pairs = _fenwick_wlcs_pairs(mid_b, mid_br, b_keys, br_keys, b_lens)
+        return pref_pairs + mid_pairs + suff_pairs_rev
+
+    rle_pairs = _rle_wlcs_pairs(mid_b, mid_br, b_keys, br_keys, b_lens)
+    if rle_pairs is not None:
+        return pref_pairs + rle_pairs + suff_pairs_rev
+
+    best_mid = _greedy_monotonic_wlcs_pairs(mid_b, mid_br, b_keys, br_keys, b_lens)
+    best_w = sum(b_lens[i] for i, _ in best_mid)
+
+    if max_split_depth > 0:
+        key_pair_costs = sorted(
+            ((cb * cnt_br[k], k) for k, cb in cnt_b.items() if cnt_br.get(k, 0) > 0),
+            key=lambda item: item[0],
+        )
+        rare_keys: set[Any] = set()
+        acc_cost = 0
+        for p_cost, rk in key_pair_costs:
+            if acc_cost + p_cost > _WLCS_PAIR_BUDGET:
+                break
+            rare_keys.add(rk)
+            acc_cost += p_cost
+
+        if rare_keys and len(rare_keys) < len(key_pair_costs):
+            rare_b = [i for i in mid_b if b_keys[i] in rare_keys]
+            rare_br = [j for j in mid_br if br_keys[j] in rare_keys]
+            anchors = _fenwick_wlcs_pairs(rare_b, rare_br, b_keys, br_keys, b_lens)
+            if anchors:
+                cand_a: list[tuple[int, int]] = []
+                prev_pb = 0
+                prev_pbr = 0
+                for ai, aj in anchors:
+                    pb = bisect.bisect_left(mid_b, ai, prev_pb)
+                    pbr = bisect.bisect_left(mid_br, aj, prev_pbr)
+                    if pb > prev_pb and pbr > prev_pbr:
+                        cand_a.extend(
+                            _ordered_wlcs_pairs(
+                                mid_b[prev_pb:pb],
+                                mid_br[prev_pbr:pbr],
+                                b_keys,
+                                br_keys,
+                                b_lens,
+                                max_split_depth=max_split_depth - 1,
+                            )
+                        )
+                    cand_a.append((ai, aj))
+                    prev_pb = pb + 1
+                    prev_pbr = pbr + 1
+                if prev_pb < len(mid_b) and prev_pbr < len(mid_br):
+                    cand_a.extend(
+                        _ordered_wlcs_pairs(
+                            mid_b[prev_pb:],
+                            mid_br[prev_pbr:],
+                            b_keys,
+                            br_keys,
+                            b_lens,
+                            max_split_depth=max_split_depth - 1,
+                        )
+                    )
+                cand_a_w = sum(b_lens[i] for i, _ in cand_a)
+                if cand_a_w > best_w:
+                    best_mid = cand_a
+
+    return pref_pairs + best_mid + suff_pairs_rev
+
+
+def _align_shared_step_instances(
+    b_slice_steps: Sequence[Step],
+    branch_steps: Sequence[Step],
+    nodes: Mapping[str, str],
+    node_lens: np.ndarray | None = None,
+    *,
+    out_same_matched_b: list[int] | None = None,
+    out_opp_matched_b: list[int] | None = None,
+    out_same_pairs: list[tuple[int, int]] | None = None,
+    out_opp_pairs: list[tuple[int, int]] | None = None,
+    out_unmatched_br: list[int] | None = None,
+    out_ins_rel_ranks: set[int] | None = None,
+    disable_greedy_trim: bool = False,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """
+    Establish an ordered 1-to-1 correspondence between step instances in
+    `b_slice_steps` and `branch_steps` so every retained copy is matched at most
+    once, any unmatched reference step runs remain genuine DEL candidates, and
+    only matched intervals are reserved in `(r_used_init, q_used_init)` prior to
+    sequence-level homologous subtraction.
+
+    Returns `(unmatched_b_runs, r_used_init, q_used_init)`.
+    """
+    m = len(b_slice_steps)
+    k = len(branch_steps)
+    if m == 0:
+        if out_unmatched_br is not None:
+            out_unmatched_br.extend(range(k))
+        if out_ins_rel_ranks is not None and k > 0:
+            out_ins_rel_ranks.add(0)
+        return [], [], []
+    if k == 0:
+        return [(0, m)], [], []
+
+    both_lazy = (
+        isinstance(b_slice_steps, LazyStepTuple)
+        and isinstance(branch_steps, LazyStepTuple)
+        and node_lens is not None
+    )
+
+    b_keys: list[Any] = []
+    b_opp_keys: list[Any] = []
+    b_lens: list[int] = []
+    b_spans: list[tuple[int, int]] = []
+    br_keys: list[Any] = []
+    br_spans: list[tuple[int, int]] = []
+
+    if both_lazy:
+        assert isinstance(b_slice_steps, LazyStepTuple)
+        assert isinstance(branch_steps, LazyStepTuple)
+        assert node_lens is not None
+        b_codes = b_slice_steps._codes.tolist()
+        br_codes = branch_steps._codes.tolist()
+        cur = 0
+        for code in b_codes:
+            slen = int(node_lens[abs(code)])
+            b_keys.append(code)
+            b_opp_keys.append(-code)
+            b_lens.append(slen if slen > 0 else 1)
+            b_spans.append((cur, cur + slen))
+            cur += slen
+        cur = 0
+        for code in br_codes:
+            slen = int(node_lens[abs(code)])
+            br_keys.append(code)
+            br_spans.append((cur, cur + slen))
+            cur += slen
+    else:
+        cur = 0
+        for st in b_slice_steps:
+            slen = _step_bp_len(st, nodes)
+            if _is_full_step(st):
+                nid_s = st.node_id
+                ori_s = st.orient
+                b_keys.append((nid_s, ori_s))
+                b_opp_keys.append((nid_s, "-" if ori_s == "+" else "+"))
+            else:
+                b_keys.append(None)
+                b_opp_keys.append(None)
+            b_lens.append(slen if slen > 0 else 1)
+            b_spans.append((cur, cur + slen))
+            cur += slen
+        cur = 0
+        for st in branch_steps:
+            slen = _step_bp_len(st, nodes)
+            if _is_full_step(st):
+                br_keys.append((st.node_id, st.orient))
+            else:
+                br_keys.append(None)
+            br_spans.append((cur, cur + slen))
+            cur += slen
+
+    matched_b = [False] * m
+    matched_br = [False] * k
+    same_pairs: list[tuple[int, int]] = []
+
+    # Pass 1: Exact same-orientation prefix/suffix trimming, then ordered 1-to-1 LCS
+    p_lo = 0
+    b_hi = m
+    br_hi = k
+    suff_same: list[tuple[int, int]] = []
+    if not (disable_greedy_trim and m * k <= _WLCS_PAIR_BUDGET):
+        while (
+            p_lo < m
+            and p_lo < k
+            and b_keys[p_lo] is not None
+            and b_keys[p_lo] == br_keys[p_lo]
+        ):
+            matched_b[p_lo] = True
+            matched_br[p_lo] = True
+            same_pairs.append((p_lo, p_lo))
+            p_lo += 1
+
+        while (
+            b_hi > p_lo
+            and br_hi > p_lo
+            and b_keys[b_hi - 1] is not None
+            and b_keys[b_hi - 1] == br_keys[br_hi - 1]
+        ):
+            b_hi -= 1
+            br_hi -= 1
+            matched_b[b_hi] = True
+            matched_br[br_hi] = True
+            suff_same.append((b_hi, br_hi))
+
+    rem_b = [i for i in range(p_lo, b_hi) if b_keys[i] is not None]
+    rem_br = [j for j in range(p_lo, br_hi) if br_keys[j] is not None]
+    if rem_b and rem_br:
+        for i_m, j_m in _ordered_wlcs_pairs(
+            rem_b,
+            rem_br,
+            b_keys,
+            br_keys,
+            b_lens,
+            disable_greedy_trim=disable_greedy_trim,
+        ):
+            matched_b[i_m] = True
+            matched_br[j_m] = True
+            same_pairs.append((i_m, j_m))
+    if suff_same:
+        suff_same.reverse()
+        same_pairs.extend(suff_same)
+
+    if out_same_matched_b is not None:
+        out_same_matched_b.extend(i_m for i_m, _ in same_pairs)
+    if out_same_pairs is not None:
+        out_same_pairs.extend(same_pairs)
+
+    # Pass 2: 1-to-1 opposite-orientation pairing on remaining unmatched full steps
+    # (prevents spurious DEL calls across unnormalized inversions while catching copy losses)
+    opp_pairs: list[tuple[int, int]] = []
+    if disable_greedy_trim:
+        chain_opp = [(-1, -1)] + same_pairs + [(m, k)]
+        for idx_op in range(len(chain_opp) - 1):
+            ip0, jp0 = chain_opp[idx_op]
+            ip1, jp1 = chain_opp[idx_op + 1]
+            sub_rem_b = [
+                i for i in range(ip0 + 1, ip1) if b_opp_keys[i] is not None
+            ]
+            sub_rem_br = [
+                j for j in range(jp0 + 1, jp1) if br_keys[j] is not None
+            ]
+            if sub_rem_b and sub_rem_br:
+                for i_o, j_o in _ordered_wlcs_pairs(
+                    sub_rem_b,
+                    sub_rem_br,
+                    b_opp_keys,
+                    br_keys,
+                    b_lens,
+                    disable_greedy_trim=True,
+                ):
+                    matched_b[i_o] = True
+                    matched_br[j_o] = True
+                    opp_pairs.append((i_o, j_o))
+                    if out_opp_matched_b is not None:
+                        out_opp_matched_b.append(i_o)
+    else:
+        rem_br_by_key: dict[Any, collections.deque[int]] = collections.defaultdict(
+            collections.deque
+        )
+        for j in range(k):
+            if not matched_br[j] and br_keys[j] is not None:
+                rem_br_by_key[br_keys[j]].append(j)
+        if rem_br_by_key:
+            for i in range(m):
+                if not matched_b[i] and b_opp_keys[i] is not None:
+                    dq = rem_br_by_key.get(b_opp_keys[i])
+                    if dq:
+                        j = dq.popleft()
+                        matched_b[i] = True
+                        matched_br[j] = True
+                        opp_pairs.append((i, j))
+                        if out_opp_matched_b is not None:
+                            out_opp_matched_b.append(i)
+    if out_opp_pairs is not None:
+        out_opp_pairs.extend(opp_pairs)
+
+    if out_unmatched_br is not None:
+        out_unmatched_br.extend(j for j in range(k) if not matched_br[j])
+    if out_ins_rel_ranks is not None:
+        anc_for_ins = (
+            sorted(same_pairs + opp_pairs) if disable_greedy_trim else same_pairs
+        )
+        chain_p = [(-1, -1)] + anc_for_ins + [(m, k)]
+        for idx_p in range(len(chain_p) - 1):
+            ip0, jp0 = chain_p[idx_p]
+            ip1, jp1 = chain_p[idx_p + 1]
+            if jp1 - jp0 > 1 and any(
+                not matched_br[jj] for jj in range(jp0 + 1, jp1)
+            ):
+                for r_bnd in range(ip0 + 1, ip1 + 1):
+                    out_ins_rel_ranks.add(r_bnd)
+
+    unmatched_b_runs: list[tuple[int, int]] = []
+    run_start: int | None = None
+    for i in range(m):
+        if not matched_b[i]:
+            if run_start is None:
+                run_start = i
+        elif run_start is not None:
+            unmatched_b_runs.append((run_start, i))
+            run_start = None
+    if run_start is not None:
+        unmatched_b_runs.append((run_start, m))
+
+    r_used_raw = [b_spans[i] for i in range(m) if matched_b[i] and b_spans[i][1] > b_spans[i][0]]
+    q_used_raw = [
+        br_spans[j] for j in range(k) if matched_br[j] and br_spans[j][1] > br_spans[j][0]
+    ]
+    return (
+        unmatched_b_runs,
+        merge_intervals(r_used_raw) if r_used_raw else [],
+        merge_intervals(q_used_raw) if q_used_raw else [],
+    )
 
 
 def reanchor_deviation(
@@ -1534,6 +2355,7 @@ class ClusterRepresentative:
     cand_to_flags: dict[str, tuple[bool, bool, bool]] = field(default_factory=dict)
     aligner: Any | None = None
     support_hap_count: int = 0
+    short_aligner: Any | None = None
 
 
 @dataclass
@@ -2536,10 +3358,17 @@ def solve_parallel_group(
     synth_comps.sort(key=_synth_comp_sort_key)
 
     rep0_aligner: Any | None = None
+    rep0_short_aligner: Any | None = None
     rep0_occurrences: list[ExtractedCandidate] = []
     rep0_cand_flags: dict[str, tuple[bool, bool, bool]] = {}
     rep0_cand_spans: dict[str, tuple[int, int, int, int]] = {}
     rep0_occ_span_cache: dict[str, tuple[bool, int, int, int]] = {}
+
+    def _get_rep0_short_aligner() -> Any:
+        nonlocal rep0_short_aligner
+        if rep0_short_aligner is None:
+            rep0_short_aligner = _make_short_mappy_aligner(rep0_seq)
+        return rep0_short_aligner
 
     def _get_occ_rep0_span(occ_seq: str) -> tuple[bool, int, int, int]:
         nonlocal rep0_aligner
@@ -2556,6 +3385,8 @@ def solve_parallel_group(
                 cluster_id=config.cluster_id,
                 cluster_win_id=config.cluster_win_id,
                 aligner=rep0_aligner,
+                cluster_cov=config.cluster_cov,
+                short_aligner=_get_rep0_short_aligner,
             )
             rep0_occ_span_cache[occ_seq] = cached
         return cached
@@ -2580,6 +3411,8 @@ def solve_parallel_group(
                     cluster_id=config.cluster_id,
                     cluster_win_id=config.cluster_win_id,
                     aligner=rep0_aligner,
+                    cluster_cov=config.cluster_cov,
+                    short_aligner=_get_rep0_short_aligner,
                 )
             )
             if not merged_rep0:
@@ -2653,6 +3486,14 @@ def solve_parallel_group(
         remaining_synth_comps = synth_comps
 
     # Step 4b: 4-criterion similarity clustering among surviving real sequences
+    def _make_rep_short_getter(rep_obj: ClusterRepresentative) -> Any:
+        def _get() -> Any:
+            if rep_obj.short_aligner is None:
+                rep_obj.short_aligner = _make_short_mappy_aligner(rep_obj.seq)
+            return rep_obj.short_aligner
+
+        return _get
+
     real_reps: list[ClusterRepresentative] = []
     for rc in remaining_real_comps:
         merged_into: ClusterRepresentative | None = None
@@ -2674,6 +3515,8 @@ def solve_parallel_group(
                     cluster_id=config.cluster_id,
                     cluster_win_id=config.cluster_win_id,
                     aligner=rep.aligner,
+                    cluster_cov=config.cluster_cov,
+                    short_aligner=_make_rep_short_getter(rep),
                 )
                 if (
                     merged_ok
@@ -2688,6 +3531,8 @@ def solve_parallel_group(
                 cluster_id=config.cluster_id,
                 cluster_win_id=config.cluster_win_id,
                 aligner=rep.aligner,
+                cluster_cov=config.cluster_cov,
+                short_aligner=_make_rep_short_getter(rep),
             ):
                 merged_into = rep
                 break
@@ -2836,9 +3681,11 @@ def solve_parallel_group(
         )
 
     rep0_aligner = None
+    rep0_short_aligner = None
     for idx_r, rep in enumerate(all_non_backbone, start=1):
         rep.rep_idx = idx_r
         rep.aligner = None
+        rep.short_aligner = None
         if not rep.is_synthetic:
             sup_sorted = tuple(sorted(rep.support_haps))
             rep.pieces = tuple(
@@ -3436,6 +4283,28 @@ class _Stage4ForkContext:
     target_node_lens: np.ndarray | None
 
 
+@dataclass(frozen=True, slots=True)
+class _SolvedContigWindow:
+    anc_l: int
+    anc_r: int
+    member_tdev_indices: tuple[int, ...]
+    is_single_full_tdev: bool
+    win_has_mh: bool
+    fallback_reason: str | None
+    unambiguous_cnvs: tuple[WindowCNVObservation, ...] = ()
+    subthreshold_cnvs: tuple[WindowCNVObservation, ...] = ()
+    ambiguous_cnv_loci: tuple[CNVLocusKey, ...] = ()
+    unambiguous_dels: tuple[tuple[int, int], ...] = ()
+    has_del_ambiguity: bool = False
+    equal_copy_spans: tuple[
+        tuple[int, int, tuple[tuple[str, str], ...], int], ...
+    ] = ()
+    non_preserved_ref_bp_ivs: tuple[tuple[int, int], ...] = ()
+    matched_1to1_ranks: tuple[int, ...] = ()
+    internal_ins_ranks: tuple[int, ...] = ()
+    unmatched_ins_node_ids: tuple[str, ...] = ()
+
+
 @dataclass(slots=True)
 class _FragmentStage4Result:
     frag_idx: int
@@ -3445,6 +4314,1768 @@ class _FragmentStage4Result:
     terminal_devs: list[tuple[tuple[int, int], DeviationSegment]]
     large_jump_devs: list[tuple[tuple[int, int], DeviationSegment]]
     pending_unanchored_unresolved: list[tuple[StepProvenance, str]]
+    solved_windows: list[_SolvedContigWindow] = field(default_factory=list)
+    micro_ins_ranks: tuple[int, ...] = ()
+
+
+def _solve_window_fallback_on_slices(
+    r_slice: Sequence[Step],
+    b_slice: Sequence[Step],
+    anc_l_w: int,
+    anc_r_w: int,
+    kept_tup: tuple[int, ...],
+    is_single_full: bool,
+    mh_w: bool,
+    fb_reason: str,
+    graph: GFAGraph,
+    config: BuildConfig,
+) -> _SolvedContigWindow:
+    """
+    Consensus-preserving atomic-window fallback solver operating directly on the
+    coalesced window `(r_slice, b_slice)`:
+      1. Generates candidate periodic arrays from actual contiguous periodic runs
+         on each side (never merging distinct loci solely because they share a node ID,
+         so `(AB)^32 (AC)^2` and `A^61 B^2 A^3` retain all distinct array loci) with a
+         single unified phase/periodicity predicate across SV, subthreshold, and equal arrays.
+      2. Solves a sparse macro-transition DAG (forward + backward DP) and projects
+         events by **consensus across all tied optimal chains**: only events supported
+         by 100% of optimal explanations are emitted deterministically, while tied
+         crossing/competing explanations (such as `A^33 B^33 -> B^34 A^34`, `U D U -> U^130`,
+         or tied shared-step/homolog deletions) record locus/window ambiguity without
+         wiping out independent unanimous events in the same window.
+    """
+    from panflat.normalizer import canonical_rotation
+
+    r_lo_w = anc_l_w + 1
+    r_hi_w = anc_r_w
+    m_w = len(r_slice)
+    n_w = len(b_slice)
+    ref_s_w = graph.ref_step_ranges[anc_l_w][1]
+    ref_e_w = graph.ref_step_ranges[anc_r_w][0]
+
+    def _unit_bp_local(u_toks: Sequence[tuple[str, str]]) -> int:
+        if isinstance(graph.nodes, CompactNodeStore):
+            return sum(graph.nodes.node_len(nid) for nid, _ in u_toks)
+        return sum(len(graph.nodes[nid]) for nid, _ in u_toks)
+
+    def _slice_nids_str(steps_seq: Sequence[Step]) -> set[str]:
+        if isinstance(steps_seq, LazyStepTuple):
+            return {
+                str(x)
+                for x in np.unique(np.abs(steps_seq._codes)).tolist()
+            }
+        return {st.node_id for st in steps_seq}
+
+    if m_w == 0:
+        unm_nids_pure = tuple(sorted(_slice_nids_str(b_slice))) if n_w > 0 else ()
+        return _SolvedContigWindow(
+            anc_l=anc_l_w,
+            anc_r=anc_r_w,
+            member_tdev_indices=kept_tup,
+            is_single_full_tdev=is_single_full,
+            win_has_mh=bool(mh_w),
+            fallback_reason=fb_reason,
+            internal_ins_ranks=(r_lo_w,) if n_w > 0 else (),
+            unmatched_ins_node_ids=unm_nids_pure,
+        )
+
+    def _extract_tok_list(
+        steps_seq: Sequence[Step],
+    ) -> list[tuple[str, str] | None]:
+        if isinstance(steps_seq, LazyStepTuple):
+            return [
+                (str(abs(c)), "+" if c > 0 else "-")
+                for c in steps_seq._codes.tolist()
+            ]
+        return [
+            (st.node_id, st.orient) if _is_full_step(st) else None
+            for st in steps_seq
+        ]
+
+    b_toks = _extract_tok_list(r_slice)
+    q_toks = _extract_tok_list(b_slice)
+
+    def _primitive_unit_of_tuple(
+        raw_t: tuple[tuple[str, str], ...],
+    ) -> tuple[tuple[tuple[str, str], ...], int]:
+        lt = len(raw_t)
+        for p_i in range(1, lt + 1):
+            if lt % p_i == 0:
+                u0 = raw_t[:p_i]
+                k0 = lt // p_i
+                if u0 * k0 == raw_t:
+                    return u0, k0
+        return raw_t, 1
+
+    def _enumerate_maximal_k2_runs(
+        toks: Sequence[tuple[str, str] | None],
+    ) -> list[
+        tuple[
+            int,
+            int,
+            int,
+            tuple[tuple[str, str], ...],
+            tuple[tuple[str, str], ...],
+        ]
+    ]:
+        """
+        Return all whole-unit maximal periodic runs `(s, e, copies >= 2, raw_u, can_u)`
+        in `toks`. Uses exact incremental KMP for `len(toks) <= 384` and linear bounded-period
+        scanning (`1 <= p <= 16` + whole-slice period) for larger mega-repeat slices.
+        """
+        n_t = len(toks)
+        if n_t < 2:
+            return []
+        can_cache: dict[
+            tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]
+        ] = {}
+        seen_runs: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
+        out_runs: list[
+            tuple[
+                int,
+                int,
+                int,
+                tuple[tuple[str, str], ...],
+                tuple[tuple[str, str], ...],
+            ]
+        ] = []
+
+        def _is_whole_unit_maximal(
+            s_i: int, e_i: int, raw_u: tuple[tuple[str, str], ...]
+        ) -> bool:
+            p_l = len(raw_u)
+            if s_i >= p_l and tuple(toks[s_i - p_l : s_i]) == raw_u:
+                return False
+            if e_i + p_l <= n_t and tuple(toks[e_i : e_i + p_l]) == raw_u:
+                return False
+            return True
+
+        def _try_record(
+            s_i: int,
+            e_i: int,
+            copies_i: int,
+            raw_u: tuple[tuple[str, str], ...],
+        ) -> None:
+            if copies_i < 2 or not _is_whole_unit_maximal(s_i, e_i, raw_u):
+                return
+            rk = (s_i, e_i, raw_u)
+            if rk in seen_runs:
+                return
+            seen_runs.add(rk)
+            can_u = can_cache.get(raw_u)
+            if can_u is None:
+                can_u = canonical_rotation(raw_u)
+                can_cache[raw_u] = can_u
+            out_runs.append((s_i, e_i, copies_i, raw_u, can_u))
+
+        if n_t <= 384:
+            for s_i in range(n_t):
+                if toks[s_i] is None:
+                    continue
+                max_l = 0
+                while s_i + max_l < n_t and toks[s_i + max_l] is not None:
+                    max_l += 1
+                if max_l < 2:
+                    continue
+                pi = [0] * max_l
+                k_p = 0
+                for off in range(1, max_l):
+                    tk = toks[s_i + off]
+                    while k_p > 0 and tk != toks[s_i + k_p]:
+                        k_p = pi[k_p - 1]
+                    if tk == toks[s_i + k_p]:
+                        k_p += 1
+                    pi[off] = k_p
+                    cur_l = off + 1
+                    per = cur_l - k_p
+                    if per < cur_l and cur_l % per == 0:
+                        raw_u = tuple(toks[s_i : s_i + per])  # type: ignore[arg-type]
+                        _try_record(s_i, s_i + cur_l, cur_l // per, raw_u)
+            return out_runs
+
+        # Large slice (> 384 steps): check whole-slice primitive period + bounded periods 1..16
+        if all(tk is not None for tk in toks):
+            p_whole = _extract_primitive_period(
+                r_slice if toks is b_toks else b_slice
+            )
+            if p_whole is not None and p_whole[1] >= 2:
+                p_len_w = len(p_whole[0])
+                raw_w = tuple(toks[:p_len_w])  # type: ignore[arg-type]
+                _try_record(0, n_t, p_whole[1], raw_w)
+
+        max_p_scan = min(16, n_t // 2)
+        for p_l in range(1, max_p_scan + 1):
+            s_i = 0
+            while s_i + 2 * p_l <= n_t:
+                if any(toks[s_i + d] is None for d in range(2 * p_l)):
+                    s_i += 1
+                    continue
+                cand_u = tuple(toks[s_i : s_i + p_l])  # type: ignore[arg-type]
+                if tuple(toks[s_i + p_l : s_i + 2 * p_l]) != cand_u:
+                    s_i += 1
+                    continue
+                if s_i >= p_l and tuple(toks[s_i - p_l : s_i]) == cand_u:
+                    s_i += 1
+                    continue
+                prim_u, sub_k = _primitive_unit_of_tuple(cand_u)
+                if sub_k > 1:
+                    s_i += 1
+                    continue
+                copies_i = 2
+                while (
+                    s_i + (copies_i + 1) * p_l <= n_t
+                    and tuple(
+                        toks[s_i + copies_i * p_l : s_i + (copies_i + 1) * p_l]
+                    )
+                    == cand_u
+                ):
+                    copies_i += 1
+                _try_record(s_i, s_i + copies_i * p_l, copies_i, cand_u)
+                s_i += copies_i * p_l - p_l + 1
+        return out_runs
+
+    b_k2_runs = _enumerate_maximal_k2_runs(b_toks)
+    q_k2_runs = _enumerate_maximal_k2_runs(q_toks)
+
+    b_occs_by_can: dict[
+        tuple[tuple[str, str], ...],
+        list[tuple[int, int, int, tuple[tuple[str, str], ...]]],
+    ] = collections.defaultdict(list)
+    q_occs_by_can: dict[
+        tuple[tuple[str, str], ...],
+        list[tuple[int, int, int, tuple[tuple[str, str], ...]]],
+    ] = collections.defaultdict(list)
+    b_seen_occ: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
+    q_seen_occ: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
+
+    for s_i, e_i, k_i, raw_u, can_u in b_k2_runs:
+        b_seen_occ.add((s_i, e_i, raw_u))
+        b_occs_by_can[can_u].append((s_i, e_i, k_i, raw_u))
+    for s_j, e_j, k_j, raw_u, can_u in q_k2_runs:
+        q_seen_occ.add((s_j, e_j, raw_u))
+        q_occs_by_can[can_u].append((s_j, e_j, k_j, raw_u))
+
+    # Add exact-phase k=1 reference-maximal occurrences for raw units that appear with k>=2 on Q
+    q_k2_raw_units = {(raw_u, can_u) for _, _, _, raw_u, can_u in q_k2_runs}
+    for raw_q_u, can_u in q_k2_raw_units:
+        p_l = len(raw_q_u)
+        if p_l > m_w:
+            continue
+        for s_i in range(0, m_w - p_l + 1):
+            if tuple(b_toks[s_i : s_i + p_l]) != raw_q_u:
+                continue
+            if s_i >= p_l and tuple(b_toks[s_i - p_l : s_i]) == raw_q_u:
+                continue
+            if s_i + 2 * p_l <= m_w and tuple(b_toks[s_i + p_l : s_i + 2 * p_l]) == raw_q_u:
+                continue
+            prim_u, sub_k = _primitive_unit_of_tuple(raw_q_u)
+            if sub_k > 1:
+                continue
+            if (s_i, s_i + p_l, raw_q_u) not in b_seen_occ:
+                b_seen_occ.add((s_i, s_i + p_l, raw_q_u))
+                b_occs_by_can[can_u].append((s_i, s_i + p_l, 1, raw_q_u))
+
+    # Symmetrically add exact-phase k=1 occurrences on Q for raw units that appear with k>=2 on B
+    b_k2_raw_units = {(raw_u, can_u) for _, _, _, raw_u, can_u in b_k2_runs}
+    for raw_b_u, can_u in b_k2_raw_units:
+        p_l = len(raw_b_u)
+        if p_l > n_w:
+            continue
+        for s_j in range(0, n_w - p_l + 1):
+            if tuple(q_toks[s_j : s_j + p_l]) != raw_b_u:
+                continue
+            if s_j >= p_l and tuple(q_toks[s_j - p_l : s_j]) == raw_b_u:
+                continue
+            if s_j + 2 * p_l <= n_w and tuple(q_toks[s_j + p_l : s_j + 2 * p_l]) == raw_b_u:
+                continue
+            prim_u, sub_k = _primitive_unit_of_tuple(raw_b_u)
+            if sub_k > 1:
+                continue
+            if (s_j, s_j + p_l, raw_b_u) not in q_seen_occ:
+                q_seen_occ.add((s_j, s_j + p_l, raw_b_u))
+                q_occs_by_can[can_u].append((s_j, s_j + p_l, 1, raw_b_u))
+
+    # When >= 2 separate reference loci share `can_u` (e.g. `U_1 D U_2 -> U^130`), a single
+    # maximal Q run `U^130` may split copies across the separate B loci; add bounded prefix/suffix
+    # splits of Q runs so competing attributions tie cleanly in the macro-DAG.
+    for can_u, b_list in list(b_occs_by_can.items()):
+        if len(b_list) < 2 or can_u not in q_occs_by_can:
+            continue
+        max_other_k = min(
+            4, sum(x[2] for x in b_list) - min(x[2] for x in b_list)
+        )
+        p_l = len(can_u)
+        extra_q: list[tuple[int, int, int, tuple[tuple[str, str], ...]]] = []
+        for s_j, e_j, k_j, raw_q_u in list(q_occs_by_can[can_u]):
+            if k_j < 2:
+                continue
+            for trim_k in range(1, min(k_j, max_other_k + 1)):
+                # Left-trimmed suffix & matching left prefix
+                ls_s, ls_e, ls_k = s_j + trim_k * p_l, e_j, k_j - trim_k
+                if (ls_s, ls_e, raw_q_u) not in q_seen_occ:
+                    q_seen_occ.add((ls_s, ls_e, raw_q_u))
+                    extra_q.append((ls_s, ls_e, ls_k, raw_q_u))
+                lp_s, lp_e, lp_k = s_j, s_j + trim_k * p_l, trim_k
+                if (lp_s, lp_e, raw_q_u) not in q_seen_occ:
+                    q_seen_occ.add((lp_s, lp_e, raw_q_u))
+                    extra_q.append((lp_s, lp_e, lp_k, raw_q_u))
+                # Right-trimmed prefix & matching right suffix
+                rp_s, rp_e, rp_k = s_j, e_j - trim_k * p_l, k_j - trim_k
+                if (rp_s, rp_e, raw_q_u) not in q_seen_occ:
+                    q_seen_occ.add((rp_s, rp_e, raw_q_u))
+                    extra_q.append((rp_s, rp_e, rp_k, raw_q_u))
+                rs_s, rs_e, rs_k = e_j - trim_k * p_l, e_j, trim_k
+                if (rs_s, rs_e, raw_q_u) not in q_seen_occ:
+                    q_seen_occ.add((rs_s, rs_e, raw_q_u))
+                    extra_q.append((rs_s, rs_e, rs_k, raw_q_u))
+        q_occs_by_can[can_u].extend(extra_q)
+
+    # Macro-edge tuple:
+    # (i1, i2, j1, j2, kind["SV_CNV"|"SUB_CNV"|"EQUAL"|"STEP"], can_u, u_bp, k_ref, k_alt, base_sc_4)
+    # where base_sc_4 = (S1_graph_bp, S2_min_bp, S5_tandem_bp, S6_pen)
+    MacroEdge = tuple[
+        int,
+        int,
+        int,
+        int,
+        Literal["SV_CNV", "SUB_CNV", "EQUAL", "STEP"],
+        tuple[tuple[str, str], ...],
+        int,
+        int,
+        int,
+        tuple[int, int, int, int],
+    ]
+    macro_edges: list[MacroEdge] = []
+    step_overlaps: set[tuple[int, int, int, int]] = set()
+    eq_diag_cells: set[tuple[int, int]] = set()
+    multi_locus_single_step_pairs: set[tuple[int, int]] = set()
+
+    for can_u, b_list in b_occs_by_can.items():
+        q_list = q_occs_by_can.get(can_u)
+        if not q_list:
+            continue
+        u_bp = _unit_bp_local(can_u)
+        unit_nids = {nid for nid, _ in can_u}
+        first_b_u = m_w
+        last_b_u = -1
+        for ii, tk_b in enumerate(b_toks):
+            if tk_b is not None and tk_b[0] in unit_nids:
+                if ii < first_b_u:
+                    first_b_u = ii
+                last_b_u = ii
+        first_q_u = n_w
+        last_q_u = -1
+        for jj, tk_q in enumerate(q_toks):
+            if tk_q is not None and tk_q[0] in unit_nids:
+                if jj < first_q_u:
+                    first_q_u = jj
+                last_q_u = jj
+
+        for i1, i2, k_ref, raw_b in b_list:
+            b_has_left = first_b_u < i1
+            b_has_right = last_b_u >= i2
+            for j1, j2, k_alt, raw_q in q_list:
+                if k_ref == 1 and k_alt == 1:
+                    if len(can_u) == 1 and raw_b == raw_q and len(b_list) >= 2:
+                        multi_locus_single_step_pairs.add((i1, j1))
+                    continue
+                if max(k_ref, k_alt) < 2:
+                    continue
+                if k_ref == k_alt and raw_b != raw_q:
+                    # Equal-copy rotated arrays have two phase-aligned overlaps.
+                    # Their exact steps still compete with CNV edges elsewhere.
+                    shift = _find_rotation_shift(raw_b, raw_q)
+                    if shift > 0:
+                        for r_off, q_off in ((shift, 0), (0, len(raw_b) - shift)):
+                            length = i2 - i1 - max(r_off, q_off)
+                            r_start, q_start = i1 + r_off, j1 + q_off
+                            step_overlaps.add(
+                                (r_start, r_start + length, q_start, q_start + length)
+                            )
+                    continue
+                # Unified phase eligibility across SV_CNV, SUB_CNV, and EQUAL
+                if min(k_ref, k_alt) == 1 and raw_b != raw_q:
+                    continue
+                if not b_has_left and first_q_u < j1:
+                    continue
+                if not b_has_right and last_q_u >= j2:
+                    continue
+                if k_ref == k_alt:
+                    e_kind: Literal["SV_CNV", "SUB_CNV", "EQUAL", "STEP"] = "EQUAL"
+                    sc4 = (2 * k_ref * u_bp, k_ref * u_bp, 0, 0)
+                    if i2 - i1 == j2 - j1 and (i2 - i1) <= 256:
+                        for d_off in range(i2 - i1):
+                            eq_diag_cells.add((i1 + d_off, j1 + d_off))
+                else:
+                    is_sv = abs(k_alt - k_ref) * u_bp >= config.min_sv_len
+                    e_kind = "SV_CNV" if is_sv else "SUB_CNV"
+                    tot_bp = (k_ref + k_alt) * u_bp
+                    sc4 = (tot_bp, min(k_ref, k_alt) * u_bp, tot_bp, -1)
+                macro_edges.append(
+                    (i1, i2, j1, j2, e_kind, can_u, u_bp, k_ref, k_alt, sc4)
+                )
+
+    for i1, i2, j1, j2 in sorted(step_overlaps):
+        bp = (
+            graph.ref_step_ranges[r_lo_w + i2 - 1][1]
+            - graph.ref_step_ranges[r_lo_w + i1][0]
+        )
+        macro_edges.append(
+            (i1, i2, j1, j2, "STEP", (), bp, 1, 1, (2 * bp, bp, 0, 0))
+        )
+
+    # Add low-multiplicity shared 1-to-1 STEP_MATCH anchors (and multi-locus boundary 1-copy matches)
+    if macro_edges:
+        b_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+        q_pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+        for ii, tk_b in enumerate(b_toks):
+            if tk_b is not None:
+                b_pos_by_tok[tk_b].append(ii)
+        for jj, tk_q in enumerate(q_toks):
+            if tk_q is not None and tk_q in b_pos_by_tok:
+                q_pos_by_tok[tk_q].append(jj)
+        added_step_pairs: set[tuple[int, int]] = set()
+        for tk_s, b_ps in b_pos_by_tok.items():
+            q_ps = q_pos_by_tok.get(tk_s)
+            if not q_ps:
+                continue
+            if len(b_ps) * len(q_ps) <= 16:
+                st_bp = _unit_bp_local((tk_s,))
+                for ii in b_ps:
+                    for jj in q_ps:
+                        if (ii, jj) not in eq_diag_cells:
+                            added_step_pairs.add((ii, jj))
+                            macro_edges.append(
+                                (
+                                    ii,
+                                    ii + 1,
+                                    jj,
+                                    jj + 1,
+                                    "STEP",
+                                    (tk_s,),
+                                    st_bp,
+                                    1,
+                                    1,
+                                    (2 * st_bp, st_bp, 0, 0),
+                                )
+                            )
+        for ii, jj in sorted(multi_locus_single_step_pairs):
+            if (ii, jj) not in added_step_pairs and (ii, jj) not in eq_diag_cells:
+                tk_m = b_toks[ii]
+                assert tk_m is not None
+                st_bp = _unit_bp_local((tk_m,))
+                macro_edges.append(
+                    (
+                        ii,
+                        ii + 1,
+                        jj,
+                        jj + 1,
+                        "STEP",
+                        (tk_m,),
+                        st_bp,
+                        1,
+                        1,
+                        (2 * st_bp, st_bp, 0, 0),
+                    )
+                )
+
+    q_cum_rel: list[int] | None = None
+
+    def _ensure_q_cum_rel() -> list[int]:
+        nonlocal q_cum_rel
+        if q_cum_rel is None:
+            q_cum_rel = [0] * (n_w + 1)
+            if (
+                isinstance(b_slice, LazyStepTuple)
+                and graph._node_lens is not None
+            ):
+                qc_abs = np.abs(b_slice._codes)
+                if n_w == 0 or int(qc_abs.max()) < int(
+                    graph._node_lens.shape[0]
+                ):
+                    q_lens_arr = graph._node_lens[qc_abs]
+                    acc_q = 0
+                    for idx_q, ln_q in enumerate(q_lens_arr.tolist()):
+                        acc_q += int(ln_q)
+                        q_cum_rel[idx_q + 1] = acc_q
+                    return q_cum_rel
+            acc_q = 0
+            for idx_q, st_q in enumerate(b_slice):
+                acc_q += _step_bp_len(st_q, graph.nodes)
+                q_cum_rel[idx_q + 1] = acc_q
+        return q_cum_rel
+
+    has_any_shared_nid = bool(
+        {tk[0] for tk in b_toks if tk is not None}
+        & {tk[0] for tk in q_toks if tk is not None}
+    )
+    b_seq_up_win: str | None = None
+    br_seq_up_win: str | None = None
+    has_partial_win = not (
+        isinstance(r_slice, LazyStepTuple) and isinstance(b_slice, LazyStepTuple)
+    ) and (
+        any(not _is_full_step(st) for st in r_slice)
+        or any(not _is_full_step(st) for st in b_slice)
+    )
+    min_hom_bp_win = min(19, max(0, ref_e_w - ref_s_w))
+    box_hom_cache: dict[
+        tuple[int, int, int, int],
+        tuple[list[tuple[int, int]], list[tuple[int, int]], bool, bool],
+    ] = {}
+
+    def _ensure_win_seqs() -> tuple[str, str]:
+        nonlocal b_seq_up_win, br_seq_up_win
+        if b_seq_up_win is None:
+            b_seq_up_win = graph.ref_seq[ref_s_w:ref_e_w].upper()
+        if br_seq_up_win is None:
+            br_seq_up_win = spell_steps(b_slice, graph.nodes).upper()
+        return b_seq_up_win, br_seq_up_win
+
+    def _eval_box_hom(
+        abs_r_s: int, abs_r_e: int, win_q_s: int, win_q_e: int
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], bool, bool]:
+        ck_b = (abs_r_s, abs_r_e, win_q_s, win_q_e)
+        cached_b = box_hom_cache.get(ck_b)
+        if cached_b is not None:
+            return cached_b
+        r_len = abs_r_e - abs_r_s
+        q_len = win_q_e - win_q_s
+        if (
+            r_len <= 0
+            or q_len <= 0
+            or min_hom_bp_win <= 0
+            or r_len < min_hom_bp_win
+            or q_len < min_hom_bp_win
+        ):
+            res_b = (
+                [(0, r_len)] if r_len > 0 else [],
+                [(0, q_len)] if q_len > 0 else [],
+                False,
+                False,
+            )
+            box_hom_cache[ck_b] = res_b
+            return res_b
+        b_up, q_up = _ensure_win_seqs()
+        b_sub = b_up[abs_r_s - ref_s_w : abs_r_e - ref_s_w]
+        q_sub = q_up[win_q_s:win_q_e]
+        cov_t1, cov_q1 = _covered_ref_and_query_intervals_1to1(
+            branch_seq_up=q_sub,
+            backbone_seq_up=b_sub,
+            min_sv_len=config.min_sv_len,
+            cluster_id=config.cluster_id,
+            cluster_win_id=config.cluster_win_id,
+        )
+        if not cov_t1:
+            res_b = ([(0, r_len)], [(0, q_len)], False, False)
+            box_hom_cache[ck_b] = res_b
+            return res_b
+        rem_b = subtract_intervals([(0, r_len)], cov_t1)
+        rem_q = (
+            subtract_intervals([(0, q_len)], cov_q1)
+            if cov_q1
+            else [(0, q_len)]
+        )
+        had_tie_b = False
+        if any((re_m - rs_m) >= config.min_sv_len for rs_m, re_m in rem_b):
+            cov_t2 = covered_ref_intervals_from_branch(
+                branch_seq_up=q_sub,
+                backbone_seq_up=b_sub,
+                min_sv_len=config.min_sv_len,
+                cluster_id=config.cluster_id,
+                cluster_win_id=config.cluster_win_id,
+                r_used_init=cov_t1,
+                q_used_init=[],
+            )
+            if cov_t2:
+                had_tie_b = True
+        res_b = (rem_b, rem_q, had_tie_b, True)
+        box_hom_cache[ck_b] = res_b
+        return res_b
+
+    def _cnv_observation(edge: MacroEdge) -> WindowCNVObservation:
+        i1, i2, _, _, kind, unit, unit_bp, k_ref, k_alt, _ = edge
+        return WindowCNVObservation(
+            r_lo=r_lo_w + i1,
+            r_hi=r_lo_w + i2,
+            unit_tokens=unit,
+            unit_bp=unit_bp,
+            k_ref=k_ref,
+            k_alt=k_alt,
+            is_sv_cnv=kind == "SV_CNV",
+        )
+
+    def _evaluate_single_chain(
+        chain_edges: Sequence[MacroEdge],
+        *,
+        resolve_residuals: bool = True,
+    ) -> tuple[
+        dict[CNVLocusKey, WindowCNVObservation],
+        tuple[tuple[int, int], ...],
+        bool,
+        set[tuple[int, int, tuple[tuple[str, str], ...], int]],
+        list[tuple[int, int]],
+        set[int],
+        set[int],
+        set[str],
+    ]:
+        nonlocal b_seq_up_win, br_seq_up_win
+        c_map: dict[CNVLocusKey, WindowCNVObservation] = {}
+        eq_set: set[tuple[int, int, tuple[tuple[str, str], ...], int]] = set()
+        sv_loss_ivs: list[tuple[int, int]] = []
+        matched_ranks_c: set[int] = set()
+        ins_ranks_c: set[int] = set()
+        unm_nids_c: set[str] = set()
+        r_used_base: list[tuple[int, int]] = []
+        q_used_base: list[tuple[int, int]] = []
+
+        gaps_c: list[tuple[int, int, int, int]] = []
+        prv_b = 0
+        prv_q = 0
+        qc_list = _ensure_q_cum_rel()
+        for edge in chain_edges:
+            i1, i2, j1, j2, ek, can_u, _, kr, ka, _ = edge
+            gaps_c.append((prv_b, i1, prv_q, j1))
+            c_abs_lo = r_lo_w + i1
+            c_abs_hi = r_lo_w + i2
+            c_bp_s = graph.ref_step_ranges[c_abs_lo][0]
+            c_bp_e = graph.ref_step_ranges[c_abs_hi - 1][1]
+            if c_bp_e > c_bp_s:
+                r_used_base.append((c_bp_s - ref_s_w, c_bp_e - ref_s_w))
+            if qc_list[j2] > qc_list[j1]:
+                q_used_base.append((qc_list[j1], qc_list[j2]))
+            if ek == "EQUAL":
+                eq_set.add((c_abs_lo, c_abs_hi, can_u, kr))
+                matched_ranks_c.update(range(c_abs_lo, c_abs_hi))
+            elif ek == "STEP":
+                for ii in range(i1, i2):
+                    rank = r_lo_w + ii
+                    token = b_toks[ii]
+                    assert token is not None
+                    matched_ranks_c.add(rank)
+                    eq_set.add((rank, rank + 1, (token,), 1))
+            else:
+                ck_l: CNVLocusKey = (c_abs_lo, c_abs_hi, can_u)
+                c_map[ck_l] = _cnv_observation(edge)
+                if ek == "SV_CNV" and ka < kr:
+                    sv_loss_ivs.append((c_bp_s, c_bp_e))
+            prv_b = i2
+            prv_q = j2
+        gaps_c.append((prv_b, m_w, prv_q, n_w))
+
+        if not resolve_residuals:
+            for g_b_lo, g_b_hi, g_q_lo, g_q_hi in gaps_c:
+                if g_q_lo < g_q_hi:
+                    ins_ranks_c.update(range(r_lo_w + g_b_lo, r_lo_w + g_b_hi + 1))
+                    unm_nids_c.update(_slice_nids_str(b_slice[g_q_lo:g_q_hi]))
+            return (
+                c_map, (), True, eq_set, sv_loss_ivs, matched_ranks_c, ins_ranks_c, unm_nids_c
+            )
+
+        boxes_fwd: list[tuple[int, int, int, int]] = []
+        boxes_rev: list[tuple[int, int, int, int]] = []
+        spliced_boxes: list[tuple[int, int, int, int]] = []
+        has_any_anchor_f = bool(chain_edges)
+        has_any_anchor_rv = bool(chain_edges)
+        has_step_tie = False
+
+        def _append_gap_boxes(
+            out_boxes: list[tuple[int, int, int, int]],
+            g_b_lo_i: int,
+            g_b_hi_i: int,
+            g_q_lo_i: int,
+            gm_i: int,
+            gn_i: int,
+            anc_pairs: Sequence[tuple[int, int]],
+        ) -> None:
+            ch_a = [(-1, -1)] + list(anc_pairs) + [(gm_i, gn_i)]
+            for idx_a in range(len(ch_a) - 1):
+                ri0, qj0 = ch_a[idx_a]
+                ri1, qj1 = ch_a[idx_a + 1]
+                mr_lo = ri0 + 1
+                mr_hi = ri1
+                mq_lo = qj0 + 1
+                mq_hi = qj1
+                if mr_lo >= mr_hi and mq_lo >= mq_hi:
+                    continue
+                if mr_hi > mr_lo:
+                    abs_rs = graph.ref_step_ranges[r_lo_w + g_b_lo_i + mr_lo][0]
+                    abs_re = graph.ref_step_ranges[
+                        r_lo_w + g_b_lo_i + mr_hi - 1
+                    ][1]
+                else:
+                    abs_rs = abs_re = (
+                        graph.ref_step_ranges[r_lo_w + g_b_lo_i + mr_hi][0]
+                        if mr_hi < gm_i
+                        else graph.ref_step_ranges[r_lo_w + g_b_hi_i - 1][1]
+                    )
+                w_qs = qc_list[g_q_lo_i + mq_lo]
+                w_qe = qc_list[g_q_lo_i + mq_hi]
+                out_boxes.append((abs_rs, abs_re, w_qs, w_qe))
+
+        for g_b_lo, g_b_hi, g_q_lo, g_q_hi in gaps_c:
+            gm = g_b_hi - g_b_lo
+            gn = g_q_hi - g_q_lo
+            if gm <= 0 and gn <= 0:
+                continue
+            if gm > 0 and gn <= 0:
+                abs_rs0 = graph.ref_step_ranges[r_lo_w + g_b_lo][0]
+                abs_re0 = graph.ref_step_ranges[r_lo_w + g_b_hi - 1][1]
+                q_pt0 = qc_list[g_q_lo]
+                boxes_fwd.append((abs_rs0, abs_re0, q_pt0, q_pt0))
+                boxes_rev.append((abs_rs0, abs_re0, q_pt0, q_pt0))
+                continue
+            if gm <= 0 and gn > 0:
+                ins_ranks_c.add(r_lo_w + g_b_lo)
+                unm_nids_c.update(_slice_nids_str(b_slice[g_q_lo:g_q_hi]))
+                r_pt0 = (
+                    graph.ref_step_ranges[r_lo_w + g_b_lo][0]
+                    if g_b_lo < m_w
+                    else ref_e_w
+                )
+                boxes_fwd.append(
+                    (r_pt0, r_pt0, qc_list[g_q_lo], qc_list[g_q_hi])
+                )
+                boxes_rev.append(
+                    (r_pt0, r_pt0, qc_list[g_q_lo], qc_list[g_q_hi])
+                )
+                continue
+            if not has_any_shared_nid:
+                abs_rs1 = graph.ref_step_ranges[r_lo_w + g_b_lo][0]
+                abs_re1 = graph.ref_step_ranges[r_lo_w + g_b_hi - 1][1]
+                boxes_fwd.append(
+                    (abs_rs1, abs_re1, qc_list[g_q_lo], qc_list[g_q_hi])
+                )
+                boxes_rev.append(
+                    (abs_rs1, abs_re1, qc_list[g_q_lo], qc_list[g_q_hi])
+                )
+                ins_ranks_c.update(
+                    range(r_lo_w + g_b_lo, r_lo_w + g_b_hi + 1)
+                )
+                unm_nids_c.update(_slice_nids_str(b_slice[g_q_lo:g_q_hi]))
+                continue
+
+            g_r_sub = r_slice[g_b_lo:g_b_hi]
+            g_q_sub = b_slice[g_q_lo:g_q_hi]
+            same_rel_f: list[int] = []
+            opp_rel_f: list[int] = []
+            same_pairs_f: list[tuple[int, int]] = []
+            opp_pairs_f: list[tuple[int, int]] = []
+            unm_q_f: list[int] = []
+            ins_r_f: set[int] = set()
+            _align_shared_step_instances(
+                b_slice_steps=g_r_sub,
+                branch_steps=g_q_sub,
+                nodes=graph.nodes,
+                node_lens=graph._node_lens,
+                out_same_matched_b=same_rel_f,
+                out_opp_matched_b=opp_rel_f,
+                out_same_pairs=same_pairs_f,
+                out_opp_pairs=opp_pairs_f,
+                out_unmatched_br=unm_q_f,
+                out_ins_rel_ranks=ins_r_f,
+                disable_greedy_trim=True,
+            )
+
+            # Reversed-order step alignment (with greedy trim disabled) to detect leftmost-vs-rightmost WLCS ties
+            g_r_rev = (
+                LazyStepTuple(g_r_sub._codes[::-1])
+                if isinstance(g_r_sub, LazyStepTuple)
+                else tuple(reversed(g_r_sub))
+            )
+            g_q_rev = (
+                LazyStepTuple(g_q_sub._codes[::-1])
+                if isinstance(g_q_sub, LazyStepTuple)
+                else tuple(reversed(g_q_sub))
+            )
+            same_rel_rv_raw: list[int] = []
+            opp_rel_rv_raw: list[int] = []
+            same_pairs_rv_raw: list[tuple[int, int]] = []
+            opp_pairs_rv_raw: list[tuple[int, int]] = []
+            unm_q_rv_raw: list[int] = []
+            ins_r_rv_raw: set[int] = set()
+            _align_shared_step_instances(
+                b_slice_steps=g_r_rev,
+                branch_steps=g_q_rev,
+                nodes=graph.nodes,
+                node_lens=graph._node_lens,
+                out_same_matched_b=same_rel_rv_raw,
+                out_opp_matched_b=opp_rel_rv_raw,
+                out_same_pairs=same_pairs_rv_raw,
+                out_opp_pairs=opp_pairs_rv_raw,
+                out_unmatched_br=unm_q_rv_raw,
+                out_ins_rel_ranks=ins_r_rv_raw,
+                disable_greedy_trim=True,
+            )
+            same_pairs_rv = [
+                (gm - 1 - ri, gn - 1 - qj)
+                for ri, qj in reversed(same_pairs_rv_raw)
+            ]
+            opp_pairs_rv = [
+                (gm - 1 - ri, gn - 1 - qj)
+                for ri, qj in reversed(opp_pairs_rv_raw)
+            ]
+            anchors_f = sorted(same_pairs_f + opp_pairs_f)
+            anchors_rv = sorted(same_pairs_rv + opp_pairs_rv)
+            if anchors_f:
+                has_any_anchor_f = True
+            if anchors_rv:
+                has_any_anchor_rv = True
+            if anchors_f != anchors_rv:
+                has_step_tie = True
+
+            _append_gap_boxes(
+                boxes_fwd, g_b_lo, g_b_hi, g_q_lo, gm, gn, anchors_f
+            )
+            _append_gap_boxes(
+                boxes_rev, g_b_lo, g_b_hi, g_q_lo, gm, gn, anchors_rv
+            )
+
+            same_rel_rv = {gm - 1 - rb for rb in same_rel_rv_raw}
+            all_opp_rel = set(opp_rel_f) | {
+                gm - 1 - rb for rb in opp_rel_rv_raw
+            }
+            for opp_rb in all_opp_rel:
+                inv_st_s, inv_st_e = graph.ref_step_ranges[
+                    r_lo_w + g_b_lo + opp_rb
+                ]
+                if (inv_st_e - inv_st_s) >= config.min_sv_len:
+                    sv_loss_ivs.append((inv_st_s, inv_st_e))
+
+            common_same_b = set(same_rel_f) & same_rel_rv
+
+            # O(|same_pairs_f|) k-way WLCS splice check: detect intermediate optimal WLCS
+            # matchings formed by splicing a leftmost prefix ending at `(ri_L, qj_L)` with
+            # a rightmost suffix starting at `(ri_R, qj_R)` (`W_f(<= ri_L) + W_rv(>= ri_R) == W*`).
+            if same_pairs_f != same_pairs_rv:
+                tot_w_f = 0
+                f_pref_entries: list[tuple[int, int, int]] = [(-1, -1, 0)]
+                for ri_f, qj_f in same_pairs_f:
+                    rs_st, re_st = graph.ref_step_ranges[
+                        r_lo_w + g_b_lo + ri_f
+                    ]
+                    tot_w_f += max(1, re_st - rs_st)
+                    f_pref_entries.append((ri_f, qj_f, tot_w_f))
+
+                tot_w_rv = 0
+                rv_by_suff_w: dict[int, tuple[int, int]] = {0: (gm, gn)}
+                for ri_r, qj_r in reversed(same_pairs_rv):
+                    rs_st, re_st = graph.ref_step_ranges[
+                        r_lo_w + g_b_lo + ri_r
+                    ]
+                    tot_w_rv += max(1, re_st - rs_st)
+                    rv_by_suff_w[tot_w_rv] = (ri_r, qj_r)
+
+                if tot_w_f == tot_w_rv and tot_w_f > 0:
+                    f_consec = set(
+                        zip(
+                            [(-1, -1)] + same_pairs_f,
+                            same_pairs_f + [(gm, gn)],
+                        )
+                    )
+                    rv_consec = set(
+                        zip(
+                            [(-1, -1)] + same_pairs_rv,
+                            same_pairs_rv + [(gm, gn)],
+                        )
+                    )
+                    for ri_L, qj_L, w_pf in f_pref_entries:
+                        rv_hit = rv_by_suff_w.get(tot_w_f - w_pf)
+                        if rv_hit is None:
+                            continue
+                        ri_R, qj_R = rv_hit
+                        if not (ri_L < ri_R and qj_L < qj_R):
+                            continue
+                        pair_lr = ((ri_L, qj_L), (ri_R, qj_R))
+                        if pair_lr in f_consec or pair_lr in rv_consec:
+                            continue
+                        if common_same_b:
+                            common_same_b.difference_update(
+                                range(ri_L + 1, ri_R)
+                            )
+                        if ri_R > ri_L + 1 and not any(
+                            ri_L < rb_o < ri_R for rb_o in all_opp_rel
+                        ):
+                            sp_rs = graph.ref_step_ranges[
+                                r_lo_w + g_b_lo + ri_L + 1
+                            ][0]
+                            sp_re = graph.ref_step_ranges[
+                                r_lo_w + g_b_lo + ri_R - 1
+                            ][1]
+                            sp_qs = qc_list[g_q_lo + qj_L + 1]
+                            sp_qe = qc_list[g_q_lo + qj_R]
+                            spliced_boxes.append((sp_rs, sp_re, sp_qs, sp_qe))
+
+            matched_ranks_c.update(r_lo_w + g_b_lo + rb for rb in common_same_b)
+            ins_ranks_c.update(r_lo_w + g_b_lo + ir for ir in ins_r_f)
+            ins_ranks_c.update(
+                r_lo_w + g_b_lo + (gm - ir) for ir in ins_r_rv_raw
+            )
+            all_unm_q = set(unm_q_f) | {gn - 1 - jq for jq in unm_q_rv_raw}
+            if all_unm_q:
+                if isinstance(g_q_sub, LazyStepTuple):
+                    q_c_abs = np.abs(g_q_sub._codes)
+                    for jq in all_unm_q:
+                        unm_nids_c.add(str(int(q_c_abs[jq])))
+                else:
+                    for jq in all_unm_q:
+                        unm_nids_c.add(g_q_sub[jq].node_id)
+
+        def _resolve_dels_from_boxes(
+            boxes_mode: Sequence[tuple[int, int, int, int]],
+            has_anchor_mode: bool,
+        ) -> tuple[list[tuple[int, int]], bool, list[tuple[int, int]]]:
+            if not boxes_mode:
+                return [], False, []
+            res_del_rel: list[tuple[int, int]] = []
+            res_ins_q: list[tuple[int, int]] = []
+            had_hom_tie = False
+            had_any_hom_cov = False
+            ambig_loss_abs: list[tuple[int, int]] = []
+
+            for abs_rs, abs_re, w_qs, w_qe in boxes_mode:
+                r_len = abs_re - abs_rs
+                q_len = w_qe - w_qs
+                if r_len <= 0:
+                    if q_len > 0:
+                        res_ins_q.append((w_qs, w_qe))
+                    continue
+                if q_len <= 0:
+                    res_del_rel.append((abs_rs - ref_s_w, abs_re - ref_s_w))
+                    continue
+                rem_b, rem_q, box_tie, any_cov = _eval_box_hom(
+                    abs_rs, abs_re, w_qs, w_qe
+                )
+                if any_cov:
+                    had_any_hom_cov = True
+                for qs_m, qe_m in rem_q:
+                    if qe_m > qs_m:
+                        res_ins_q.append((w_qs + qs_m, w_qs + qe_m))
+                if box_tie:
+                    had_hom_tie = True
+                    ambig_loss_abs.append((abs_rs, abs_re))
+                else:
+                    for rs_m, re_m in rem_b:
+                        if re_m > rs_m:
+                            res_del_rel.append(
+                                (
+                                    abs_rs - ref_s_w + rs_m,
+                                    abs_rs - ref_s_w + re_m,
+                                )
+                            )
+
+            merged_del_rel = (
+                merge_intervals(res_del_rel) if res_del_rel else []
+            )
+            has_matched_tr = (
+                has_anchor_mode or had_any_hom_cov or has_partial_win
+            )
+            if (
+                merged_del_rel
+                and res_ins_q
+                and has_matched_tr
+                and any(
+                    (re_d - rs_d) >= config.min_sv_len
+                    for rs_d, re_d in merged_del_rel
+                )
+            ):
+                tot_b_bp = ref_e_w - ref_s_w
+                tot_q_bp = qc_list[n_w]
+                merged_ins_q = merge_intervals(res_ins_q)
+                b_up, q_up = _ensure_win_seqs()
+                r_locked = complement_intervals(tot_b_bp, merged_del_rel)
+                q_locked = complement_intervals(tot_q_bp, merged_ins_q)
+                tr_cov = covered_ref_intervals_from_branch(
+                    branch_seq_up=q_up,
+                    backbone_seq_up=b_up,
+                    min_sv_len=config.min_sv_len,
+                    cluster_id=config.cluster_id,
+                    cluster_win_id=config.cluster_win_id,
+                    r_used_init=r_locked,
+                    q_used_init=q_locked,
+                )
+                if tr_cov:
+                    merged_del_rel = subtract_intervals(merged_del_rel, tr_cov)
+
+            kept_abs = [
+                (ref_s_w + rs_d, ref_s_w + re_d)
+                for rs_d, re_d in merged_del_rel
+                if (re_d - rs_d) >= config.min_sv_len
+            ]
+            all_loss = merge_intervals(kept_abs + ambig_loss_abs)
+            return kept_abs, had_hom_tie, all_loss
+
+        dels_f, amb_f, loss_f = _resolve_dels_from_boxes(
+            boxes_fwd, has_any_anchor_f
+        )
+        if not has_step_tie:
+            sv_loss_ivs.extend(loss_f)
+            return (
+                c_map,
+                tuple(dels_f),
+                amb_f,
+                eq_set,
+                sv_loss_ivs,
+                matched_ranks_c,
+                ins_ranks_c,
+                unm_nids_c,
+            )
+
+        dels_rv, amb_rv, loss_rv = _resolve_dels_from_boxes(
+            boxes_rev, has_any_anchor_rv
+        )
+        set_f = set(dels_f)
+        set_rv = set(dels_rv)
+        common_set = set_f & set_rv
+        has_d_amb = amb_f or amb_rv or (set_f != set_rv)
+        sv_loss_ivs.extend(loss_f)
+        sv_loss_ivs.extend(loss_rv)
+
+        for sp_rs, sp_re, sp_qs, sp_qe in spliced_boxes:
+            sp_rem_b, _, sp_tie, _ = _eval_box_hom(sp_rs, sp_re, sp_qs, sp_qe)
+            if sp_tie:
+                has_d_amb = True
+                sv_loss_ivs.append((sp_rs, sp_re))
+                sp_dels_set: set[tuple[int, int]] = set()
+            else:
+                sp_dels_set = {
+                    (sp_rs + rs_m, sp_rs + re_m)
+                    for rs_m, re_m in sp_rem_b
+                    if (re_m - rs_m) >= config.min_sv_len
+                }
+                sv_loss_ivs.extend(sp_dels_set)
+            ov_common = {
+                d_iv
+                for d_iv in common_set
+                if max(d_iv[0], sp_rs) < min(d_iv[1], sp_re)
+            }
+            if sp_dels_set != ov_common:
+                has_d_amb = True
+                common_set.difference_update(ov_common - sp_dels_set)
+
+        common_d = tuple(sorted(common_set))
+        return (
+            c_map,
+            common_d,
+            has_d_amb,
+            eq_set,
+            sv_loss_ivs,
+            matched_ranks_c,
+            ins_ranks_c,
+            unm_nids_c,
+        )
+
+    macro_edges.sort(key=lambda e: (e[0], e[1], e[2], e[3]))
+    max_macro_edges = 512
+    max_macro_paths = 64
+
+    def _cnv_loci(edges: Iterable[MacroEdge]) -> set[CNVLocusKey]:
+        return {
+            (r_lo_w + i1, r_lo_w + i2, can_u)
+            for i1, i2, _, _, kind, can_u, _, _, _, _ in edges
+            if kind in ("SV_CNV", "SUB_CNV")
+        }
+
+    def _solve_macro_block(
+        edges: Sequence[MacroEdge],
+        source: tuple[int, int],
+        sink: tuple[int, int],
+    ) -> tuple[
+        list[tuple[MacroEdge, ...]],
+        dict[CNVLocusKey, WindowCNVObservation],
+        set[CNVLocusKey],
+        bool,
+    ]:
+        k_me = len(edges)
+        neg_inf4 = (-10**18, -10**18, -10**18, -10**18)
+
+        def _add4(
+            a4: tuple[int, int, int, int], b4: tuple[int, int, int, int]
+        ) -> tuple[int, int, int, int]:
+            return (
+                a4[0] + b4[0],
+                a4[1] + b4[1],
+                a4[2] + b4[2],
+                a4[3] + b4[3],
+            )
+
+        def _gap_sc4(
+            i2_p: int, j2_p: int, i1_n: int, j1_n: int
+        ) -> tuple[int, int, int, int]:
+            pen = (-1 if i1_n > i2_p else 0) + (-1 if j1_n > j2_p else 0)
+            return (0, 0, 0, pen)
+
+        # Vertices: 0..k_me-1 are edges; SRC = k_me; SNK = k_me + 1
+        src_v = k_me
+        snk_v = k_me + 1
+        fwd4: list[tuple[int, int, int, int]] = [neg_inf4] * (k_me + 2)
+        fwd4[src_v] = (0, 0, 0, 0)
+        for vi in range(k_me):
+            i1_v, _, j1_v, _, _, _, _, _, _, sc_v = edges[vi]
+            best_in = _add4(_gap_sc4(*source, i1_v, j1_v), sc_v)
+            for ui in range(vi):
+                if edges[ui][1] <= i1_v and edges[ui][3] <= j1_v:
+                    cand_in = _add4(
+                        fwd4[ui],
+                        _add4(
+                            _gap_sc4(
+                                edges[ui][1],
+                                edges[ui][3],
+                                i1_v,
+                                j1_v,
+                            ),
+                            sc_v,
+                        ),
+                    )
+                    if cand_in > best_in:
+                        best_in = cand_in
+            fwd4[vi] = best_in
+
+        best_snk = _gap_sc4(*source, *sink)
+        for ui in range(k_me):
+            cand_snk = _add4(
+                fwd4[ui],
+                _gap_sc4(edges[ui][1], edges[ui][3], *sink),
+            )
+            if cand_snk > best_snk:
+                best_snk = cand_snk
+        fwd4[snk_v] = best_snk
+
+        bwd4: list[tuple[int, int, int, int]] = [neg_inf4] * (k_me + 2)
+        bwd4[snk_v] = (0, 0, 0, 0)
+        for ui in range(k_me - 1, -1, -1):
+            _, i2_u, _, j2_u, _, _, _, _, _, _ = edges[ui]
+            best_out = _gap_sc4(i2_u, j2_u, *sink)
+            for vi in range(ui + 1, k_me):
+                i1_v, _, j1_v, _, _, _, _, _, _, sc_v = edges[vi]
+                if i2_u <= i1_v and j2_u <= j1_v:
+                    cand_out = _add4(
+                        _add4(_gap_sc4(i2_u, j2_u, i1_v, j1_v), sc_v),
+                        bwd4[vi],
+                    )
+                    if cand_out > best_out:
+                        best_out = cand_out
+            bwd4[ui] = best_out
+
+        # Build optimal macro sub-DAG
+        opt_adj_m: dict[int, list[int]] = collections.defaultdict(list)
+        ways_in_m = [0] * (k_me + 2)
+        ways_in_m[src_v] = 1
+        if _gap_sc4(*source, *sink) == best_snk:
+            opt_adj_m[src_v].append(snk_v)
+            ways_in_m[snk_v] += 1
+        for vi in range(k_me):
+            i1_v, _, j1_v, _, _, _, _, _, _, sc_v = edges[vi]
+            if (
+                _add4(_add4(_gap_sc4(*source, i1_v, j1_v), sc_v), bwd4[vi])
+                == best_snk
+            ):
+                opt_adj_m[src_v].append(vi)
+                ways_in_m[vi] += 1
+        for ui in range(k_me):
+            if ways_in_m[ui] == 0:
+                continue
+            _, i2_u, _, j2_u, _, _, _, _, _, _ = edges[ui]
+            for vi in range(ui + 1, k_me):
+                i1_v, _, j1_v, _, _, _, _, _, _, sc_v = edges[vi]
+                if i2_u <= i1_v and j2_u <= j1_v:
+                    if (
+                        _add4(
+                            fwd4[ui],
+                            _add4(
+                                _add4(_gap_sc4(i2_u, j2_u, i1_v, j1_v), sc_v),
+                                bwd4[vi],
+                            ),
+                        )
+                        == best_snk
+                    ):
+                        opt_adj_m[ui].append(vi)
+                        ways_in_m[vi] += ways_in_m[ui]
+            if _add4(fwd4[ui], _gap_sc4(i2_u, j2_u, *sink)) == best_snk:
+                opt_adj_m[ui].append(snk_v)
+                ways_in_m[snk_v] += ways_in_m[ui]
+
+        n_opt_m = ways_in_m[snk_v]
+        if n_opt_m <= max_macro_paths:
+            optimal_chains: list[tuple[MacroEdge, ...]] = []
+            stk_m: list[MacroEdge] = []
+
+            def _enum_m(cur_v: int) -> None:
+                if cur_v == snk_v:
+                    optimal_chains.append(tuple(stk_m))
+                    return
+                for nxt_v in opt_adj_m.get(cur_v, ()):
+                    if nxt_v == snk_v:
+                        _enum_m(snk_v)
+                    else:
+                        stk_m.append(edges[nxt_v])
+                        _enum_m(nxt_v)
+                        stk_m.pop()
+
+            _enum_m(src_v)
+            return optimal_chains, {}, set(), True
+
+        # Project only mandatory edges as placements when path enumeration
+        # exceeds its bound. The incomplete chain cannot resolve DEL.
+        ways_out_m = [0] * (k_me + 2)
+        ways_out_m[snk_v] = 1
+        for ui in range(k_me - 1, -1, -1):
+            ways_out_m[ui] = sum(ways_out_m[v] for v in opt_adj_m.get(ui, ()))
+        unanimous_chain: list[MacroEdge] = []
+        partial_support: dict[tuple[CNVLocusKey, int], tuple[MacroEdge, int]] = {}
+        for vi, edge in enumerate(edges):
+            v_paths = ways_in_m[vi] * ways_out_m[vi]
+            if v_paths == n_opt_m:
+                unanimous_chain.append(edge)
+            elif v_paths and edge[4] in ("SV_CNV", "SUB_CNV"):
+                i1, i2, _, _, _, unit, _, _, k_alt, _ = edge
+                locus: CNVLocusKey = (r_lo_w + i1, r_lo_w + i2, unit)
+                key = locus, k_alt
+                _, support = partial_support.get(key, (edge, 0))
+                partial_support[key] = edge, support + v_paths
+
+        # Paths can use at most one edge with the same reference span.
+        # Sum the supports of equivalent CNV placements to count the event.
+        confirmed: dict[CNVLocusKey, WindowCNVObservation] = {}
+        ambiguous: set[CNVLocusKey] = set()
+        for (locus, _), (edge, support) in partial_support.items():
+            if support == n_opt_m:
+                confirmed[locus] = _cnv_observation(edge)
+            else:
+                ambiguous.add(locus)
+        return [tuple(unanimous_chain)], confirmed, ambiguous, False
+
+    whole_source, whole_sink = (0, 0), (m_w, n_w)
+    if len(macro_edges) <= max_macro_edges:
+        chains_to_eval, counted_cnvs, extra_ambig_cnvs, complete_macro = (
+            _solve_macro_block(macro_edges, whole_source, whole_sink)
+        )
+    else:
+        # Every candidate before a bridge fits before it on both axes, and
+        # every candidate after it fits after it. Its positive first score
+        # term therefore makes it mandatory, even when either side is skipped.
+        suffix_start = [whole_sink] * (len(macro_edges) + 1)
+        for idx in range(len(macro_edges) - 1, -1, -1):
+            edge = macro_edges[idx]
+            next_i, next_j = suffix_start[idx + 1]
+            suffix_start[idx] = min(edge[0], next_i), min(edge[2], next_j)
+
+        blocks: list[tuple[int, int, tuple[int, int], tuple[int, int]]] = []
+        bridges: list[MacroEdge] = []
+        block_begin = 0
+        block_source = whole_source
+        prefix_i, prefix_j = whole_source
+        for idx, edge in enumerate(macro_edges):
+            next_i, next_j = suffix_start[idx + 1]
+            if (
+                edge[9][0] > 0
+                and prefix_i <= edge[0] and prefix_j <= edge[2]
+                and edge[1] <= next_i and edge[3] <= next_j
+            ):
+                blocks.append((block_begin, idx, block_source, (edge[0], edge[2])))
+                bridges.append(edge)
+                block_begin = idx + 1
+                block_source = edge[1], edge[3]
+            prefix_i, prefix_j = max(prefix_i, edge[1]), max(prefix_j, edge[3])
+        blocks.append((block_begin, len(macro_edges), block_source, whole_sink))
+
+        # Fund small independent blocks first. Keep a single quadratic budget
+        # for the window, including when there are many individually small blocks.
+        comparisons_left = max_macro_edges ** 2
+        counted_cnvs = {}
+        extra_ambig_cnvs = set()
+        complete_macro = True
+        options: list[list[tuple[MacroEdge, ...]]] = [[()]] * len(blocks)
+        n_global_paths = 1
+        for block_idx in sorted(range(len(blocks)), key=lambda i: blocks[i][1] - blocks[i][0]):
+            begin, end, source, sink = blocks[block_idx]
+            cost = (end - begin) ** 2
+            if not cost:
+                continue
+            edges = macro_edges[begin:end]
+            if cost > comparisons_left:
+                extra_ambig_cnvs.update(_cnv_loci(edges))
+                complete_macro = False
+                continue
+            comparisons_left -= cost
+            choices, block_cnvs, ambiguous_loci, block_complete = _solve_macro_block(
+                edges, source, sink
+            )
+            counted_cnvs.update(block_cnvs)
+            extra_ambig_cnvs.update(ambiguous_loci)
+            options[block_idx] = choices
+            n_global_paths = min(max_macro_paths + 1, n_global_paths * len(choices))
+            complete_macro &= block_complete
+
+        ordered_choices: list[list[tuple[MacroEdge, ...]]] = []
+        for block_idx, choices in enumerate(options):
+            ordered_choices.append(choices)
+            if block_idx < len(bridges):
+                ordered_choices.append([(bridges[block_idx],)])
+        complete_macro &= n_global_paths <= max_macro_paths
+        if complete_macro:
+            # A global chain retains the full residual query pool, including
+            # query segments that can rescue a deletion across a bridge.
+            chain_parts = itertools.product(*ordered_choices)
+        else:
+            # With DEL projection disabled, each remaining signal depends on
+            # one block and its fixed bridges. Visit every block alternative
+            # without enumerating their Cartesian product.
+            chain_parts = (
+                tuple(choices[path_idx % len(choices)] for choices in ordered_choices)
+                for path_idx in range(max(map(len, ordered_choices)))
+            )
+        chains_to_eval = [
+            tuple(itertools.chain.from_iterable(parts))
+            for parts in chain_parts
+        ]
+
+    # Aggregate projections across all optimal chains by exact intersection / union
+    per_c_cnvs: list[dict[CNVLocusKey, WindowCNVObservation]] = []
+    per_c_dels: list[tuple[tuple[int, int], ...]] = []
+    per_c_eq: list[set[tuple[int, int, tuple[tuple[str, str], ...], int]]] = []
+    per_c_mr: list[set[int]] = []
+    any_del_amb = False
+    all_loss_ivs: list[tuple[int, int]] = [] if complete_macro else [(ref_s_w, ref_e_w)]
+    all_loss_ivs.extend(
+        (
+            graph.ref_step_ranges[obs.r_lo][0],
+            graph.ref_step_ranges[obs.r_hi - 1][1],
+        )
+        for obs in counted_cnvs.values()
+        if obs.is_sv_cnv and obs.k_alt < obs.k_ref
+    )
+    union_ins_r: set[int] = set()
+    union_unm_nids: set[str] = set()
+    all_cnv_keys_fb: set[CNVLocusKey] = set()
+
+    for ch_e in chains_to_eval:
+        c_m, d_t, d_amb, eq_s, loss_l, mr_s, ir_s, un_s = (
+            _evaluate_single_chain(ch_e, resolve_residuals=complete_macro)
+        )
+        c_m.update(counted_cnvs)
+        per_c_cnvs.append(c_m)
+        per_c_dels.append(d_t)
+        if d_amb:
+            any_del_amb = True
+        per_c_eq.append(eq_s)
+        per_c_mr.append(mr_s)
+        all_loss_ivs.extend(loss_l)
+        union_ins_r.update(ir_s)
+        union_unm_nids.update(un_s)
+        all_cnv_keys_fb.update(c_m.keys())
+
+    unamb_cnvs_out: list[WindowCNVObservation] = []
+    sub_cnvs_out: list[WindowCNVObservation] = []
+    ambig_cnvs_out: set[CNVLocusKey] = set(extra_ambig_cnvs)
+    for lk in sorted(all_cnv_keys_fb):
+        if lk in ambig_cnvs_out:
+            continue
+        obs0 = per_c_cnvs[0].get(lk)
+        if obs0 is not None and all(
+            (lk in cm and cm[lk].k_alt == obs0.k_alt) for cm in per_c_cnvs[1:]
+        ):
+            if obs0.is_sv_cnv:
+                unamb_cnvs_out.append(obs0)
+            else:
+                sub_cnvs_out.append(obs0)
+        else:
+            ambig_cnvs_out.add(lk)
+
+    del_sets_fb = [set(dt) for dt in per_c_dels]
+    common_dels_fb = sorted(set.intersection(*del_sets_fb))
+    union_dels_fb = set.union(*del_sets_fb)
+    if len(common_dels_fb) != len(union_dels_fb):
+        any_del_amb = True
+    all_loss_ivs.extend(union_dels_fb)
+
+    common_eq_fb = (
+        tuple(sorted(set.intersection(*per_c_eq))) if per_c_eq else ()
+    )
+    common_mr_fb = (
+        tuple(sorted(set.intersection(*per_c_mr))) if per_c_mr else ()
+    )
+    merged_np_out = (
+        tuple(merge_intervals(all_loss_ivs)) if all_loss_ivs else ()
+    )
+
+    return _SolvedContigWindow(
+        anc_l=anc_l_w,
+        anc_r=anc_r_w,
+        member_tdev_indices=kept_tup,
+        is_single_full_tdev=is_single_full,
+        win_has_mh=bool(mh_w),
+        fallback_reason=fb_reason,
+        unambiguous_cnvs=tuple(unamb_cnvs_out),
+        subthreshold_cnvs=tuple(sub_cnvs_out),
+        ambiguous_cnv_loci=tuple(sorted(ambig_cnvs_out)),
+        unambiguous_dels=tuple(common_dels_fb),
+        has_del_ambiguity=any_del_amb,
+        equal_copy_spans=common_eq_fb,
+        non_preserved_ref_bp_ivs=merged_np_out,
+        matched_1to1_ranks=common_mr_fb,
+        internal_ins_ranks=tuple(sorted(union_ins_r)),
+        unmatched_ins_node_ids=tuple(sorted(union_unm_nids)),
+    )
+
+
+def _solve_atomic_windows_for_fragment(
+    norm_frag: PathFragment,
+    ref_steps: Sequence[Step],
+    analysis: _ContigAnalysis,
+    main_chain: Sequence[ProjectedAnchor],
+    all_normal_subdevs: Sequence[tuple[int, int, int, int, bool, int]],
+    terminal_devs: Sequence[tuple[tuple[int, int], DeviationSegment]],
+    unnormalized_branch_ranges: Sequence[tuple[int, int]],
+    graph: GFAGraph,
+    config: BuildConfig,
+) -> tuple[list[_SolvedContigWindow], tuple[int, ...]]:
+    """
+    Coalesce touching normal sub-deviations and boundary-absorbed `main_chain`
+    anchors on `norm_frag` into disjoint atomic competition windows, and run
+    `solve_window_dag` on each window containing at least one kept `terminal_dev`.
+    """
+    micro_ins: set[int] = set()
+    for ta_m, tb_m, bs_m, be_m, _, k_idx_m in all_normal_subdevs:
+        if k_idx_m < 0 and ta_m + 1 == tb_m and be_m > bs_m:
+            micro_ins.add(tb_m)
+
+    if not terminal_devs or not all_normal_subdevs:
+        return [], tuple(sorted(micro_ins))
+
+    n_ref = len(ref_steps)
+    n_frag = len(norm_frag.steps)
+    use_lazy_both = isinstance(norm_frag.steps, LazyStepTuple) and isinstance(
+        ref_steps, LazyStepTuple
+    )
+    f_codes = norm_frag.steps._codes if use_lazy_both else None  # type: ignore[union-attr]
+    r_codes = ref_steps._codes if use_lazy_both else None  # type: ignore[union-attr]
+
+    def _ov_unnorm(bs: int, be: int) -> bool:
+        for us, ue in unnormalized_branch_ranges:
+            if bs == be:
+                if us <= bs <= ue:
+                    return True
+            elif max(bs, us) < min(be, ue):
+                return True
+        return False
+
+    def _inv_boundary_between(
+        anc_l_c: int, r_lo_c: int, r_hi_c: int, anc_r_c: int
+    ) -> bool:
+        return any(
+            max(r_lo_c, n_lo) <= min(r_hi_c - 1, n_hi)
+            and not (n_lo <= anc_l_c and anc_r_c <= n_hi)
+            for n_lo, n_hi in analysis.normalized_inv_rank_spans
+        )
+
+    sub_sorted = sorted(all_normal_subdevs, key=lambda x: (x[0], x[1]))
+    tdev_rank_to_b: dict[int, int] = {}
+    for ta_s, tb_s, bs_s, be_s, _, _ in sub_sorted:
+        if 0 < bs_s <= n_frag:
+            tdev_rank_to_b.setdefault(ta_s, bs_s - 1)
+        if 0 <= be_s < n_frag:
+            tdev_rank_to_b.setdefault(tb_s, be_s)
+
+    is_lazy_mc = isinstance(main_chain, LazyProjectedAnchorSequence)
+    mc_r_arr = main_chain.rank_in_b if is_lazy_mc else None  # type: ignore[union-attr]
+    mc_b_arr = main_chain.branch_step_idx if is_lazy_mc else None  # type: ignore[union-attr]
+    mc_dict: dict[int, int] | None = None
+    mc_sorted_r: list[int] | None = None
+
+    def _frag_idx_of_rank(r: int) -> int:
+        if r not in analysis.covered_ranks:
+            return -1
+        if r in tdev_rank_to_b:
+            return tdev_rank_to_b[r]
+        if is_lazy_mc:
+            assert mc_r_arr is not None and mc_b_arr is not None
+            n_mc = int(mc_r_arr.shape[0])
+            pos = int(np.searchsorted(mc_r_arr, r, side="left"))
+            if pos < n_mc and int(mc_r_arr[pos]) == r:
+                return int(mc_b_arr[pos])
+            if 0 < pos:
+                rp = int(mc_r_arr[pos - 1])
+                cb = int(mc_b_arr[pos - 1]) + (r - rp)
+                if 0 <= cb < n_frag:
+                    if use_lazy_both:
+                        assert f_codes is not None and r_codes is not None
+                        if int(f_codes[cb]) == int(r_codes[r]):
+                            return cb
+                    elif norm_frag.steps[cb].token == ref_steps[r].token:
+                        return cb
+            return -1
+        nonlocal mc_dict, mc_sorted_r
+        if mc_dict is None:
+            mc_dict = {
+                anc.rank_in_b: anc.branch_step_idx for anc in main_chain
+            }
+            mc_dict.update(tdev_rank_to_b)
+            mc_sorted_r = sorted(mc_dict.keys())
+        if r in mc_dict:
+            return mc_dict[r]
+        assert mc_sorted_r is not None
+        pos = bisect.bisect_left(mc_sorted_r, r)
+        if 0 < pos < len(mc_sorted_r):
+            rp = mc_sorted_r[pos - 1]
+            cb = mc_dict[rp] + (r - rp)
+            if 0 <= cb < n_frag and norm_frag.steps[cb].token == ref_steps[r].token:
+                return cb
+        return -1
+
+    def _branch_contains_ref_rank_nid(b_lo_c: int, b_hi_c: int, r_anc: int) -> bool:
+        if b_hi_c <= b_lo_c:
+            return False
+        if use_lazy_both:
+            assert f_codes is not None and r_codes is not None
+            target_nid = abs(int(r_codes[r_anc]))
+            return bool(np.any(np.abs(f_codes[b_lo_c:b_hi_c]) == target_nid))
+        target_s = ref_steps[r_anc].node_id
+        return any(
+            norm_frag.steps[jj].node_id == target_s
+            for jj in range(b_lo_c, b_hi_c)
+        )
+
+    # [anc_l, anc_r, b_lo, b_hi, has_mh, kept_tdev_indices]
+    win_list: list[list[Any]] = [
+        [
+            ta_s,
+            tb_s,
+            bs_s,
+            be_s,
+            mh_s,
+            [k_idx_s] if k_idx_s >= 0 else [],
+        ]
+        for ta_s, tb_s, bs_s, be_s, mh_s, k_idx_s in sub_sorted
+    ]
+
+    changed = True
+    while changed:
+        changed = False
+        idx_w = 0
+        while idx_w < len(win_list):
+            anc_l_w, anc_r_w, b_lo_w, b_hi_w, mh_w, kept_w = win_list[idx_w]
+            if not kept_w:
+                idx_w += 1
+                continue
+
+            if anc_l_w >= 1 and _branch_contains_ref_rank_nid(
+                b_lo_w, b_hi_w, anc_l_w
+            ):
+                if idx_w > 0 and win_list[idx_w - 1][1] == anc_l_w:
+                    prev_w = win_list[idx_w - 1]
+                    new_l = prev_w[0]
+                    new_blo = prev_w[2]
+                    if (
+                        (
+                            graph.ref_step_ranges[anc_r_w][0]
+                            - graph.ref_step_ranges[new_l][1]
+                        )
+                        <= config.max_jump
+                        and _contig_covers_anchor_pair(analysis, new_l, anc_r_w)
+                        and not _ov_unnorm(new_blo - 1, b_hi_w + 1)
+                        and not _inv_boundary_between(
+                            new_l, new_l + 1, anc_r_w, anc_r_w
+                        )
+                    ):
+                        win_list[idx_w - 1] = [
+                            new_l,
+                            anc_r_w,
+                            new_blo,
+                            b_hi_w,
+                            bool(prev_w[4] or mh_w),
+                            prev_w[5] + kept_w,
+                        ]
+                        del win_list[idx_w]
+                        changed = True
+                        continue
+                else:
+                    cand_l = anc_l_w - 1
+                    cand_b_anc = _frag_idx_of_rank(cand_l)
+                    if (
+                        cand_b_anc >= 0
+                        and cand_b_anc + 1 == b_lo_w - 1
+                        and (
+                            graph.ref_step_ranges[anc_r_w][0]
+                            - graph.ref_step_ranges[cand_l][1]
+                        )
+                        <= config.max_jump
+                        and _contig_covers_anchor_pair(analysis, cand_l, anc_r_w)
+                        and not _ov_unnorm(cand_b_anc, b_hi_w + 1)
+                        and not _inv_boundary_between(
+                            cand_l, cand_l + 1, anc_r_w, anc_r_w
+                        )
+                    ):
+                        win_list[idx_w] = [
+                            cand_l,
+                            anc_r_w,
+                            b_lo_w - 1,
+                            b_hi_w,
+                            mh_w,
+                            kept_w,
+                        ]
+                        changed = True
+                        continue
+
+            if anc_r_w <= n_ref - 2 and _branch_contains_ref_rank_nid(
+                b_lo_w, b_hi_w, anc_r_w
+            ):
+                if idx_w + 1 < len(win_list) and win_list[idx_w + 1][0] == anc_r_w:
+                    next_w = win_list[idx_w + 1]
+                    new_r = next_w[1]
+                    new_bhi = next_w[3]
+                    if (
+                        (
+                            graph.ref_step_ranges[new_r][0]
+                            - graph.ref_step_ranges[anc_l_w][1]
+                        )
+                        <= config.max_jump
+                        and _contig_covers_anchor_pair(analysis, anc_l_w, new_r)
+                        and not _ov_unnorm(b_lo_w - 1, new_bhi + 1)
+                        and not _inv_boundary_between(
+                            anc_l_w, anc_l_w + 1, new_r, new_r
+                        )
+                    ):
+                        win_list[idx_w] = [
+                            anc_l_w,
+                            new_r,
+                            b_lo_w,
+                            new_bhi,
+                            bool(mh_w or next_w[4]),
+                            kept_w + next_w[5],
+                        ]
+                        del win_list[idx_w + 1]
+                        changed = True
+                        continue
+                else:
+                    cand_r = anc_r_w + 1
+                    cand_b_anc = _frag_idx_of_rank(cand_r)
+                    if (
+                        cand_b_anc >= 0
+                        and cand_b_anc == b_hi_w + 1
+                        and (
+                            graph.ref_step_ranges[cand_r][0]
+                            - graph.ref_step_ranges[anc_l_w][1]
+                        )
+                        <= config.max_jump
+                        and _contig_covers_anchor_pair(analysis, anc_l_w, cand_r)
+                        and not _ov_unnorm(b_lo_w - 1, cand_b_anc + 1)
+                        and not _inv_boundary_between(
+                            anc_l_w, anc_l_w + 1, cand_r, cand_r
+                        )
+                    ):
+                        win_list[idx_w] = [
+                            anc_l_w,
+                            cand_r,
+                            b_lo_w,
+                            b_hi_w + 1,
+                            mh_w,
+                            kept_w,
+                        ]
+                        changed = True
+                        continue
+
+            idx_w += 1
+
+    scfg = ShadowSolverConfig(
+        min_sv_len=config.min_sv_len,
+        cluster_id=config.cluster_id,
+        cluster_win_id=config.cluster_win_id,
+        verify_small_windows_with_oracle=False,
+    )
+    solved_out: list[_SolvedContigWindow] = []
+    for anc_l_w, anc_r_w, b_lo_w, b_hi_w, mh_w, kept_w in win_list:
+        if not kept_w:
+            continue
+        r_lo_w = anc_l_w + 1
+        r_hi_w = anc_r_w
+        m_w = r_hi_w - r_lo_w
+        n_w = b_hi_w - b_lo_w
+        if m_w <= 0 and n_w <= 0:
+            continue
+        kept_tup = tuple(kept_w)
+        is_single_full = (
+            len(kept_tup) == 1
+            and terminal_devs[kept_tup[0]][0] == (anc_l_w, anc_r_w)
+        )
+        if m_w > scfg.dag_max_steps_per_side or n_w > scfg.dag_max_steps_per_side:
+            solved_out.append(
+                _solve_window_fallback_on_slices(
+                    r_slice=ref_steps[r_lo_w:r_hi_w],
+                    b_slice=norm_frag.steps[b_lo_w:b_hi_w],
+                    anc_l_w=anc_l_w,
+                    anc_r_w=anc_r_w,
+                    kept_tup=kept_tup,
+                    is_single_full=is_single_full,
+                    mh_w=bool(mh_w),
+                    fb_reason=f"step_limit({m_w}x{n_w}>{scfg.dag_max_steps_per_side})",
+                    graph=graph,
+                    config=config,
+                )
+            )
+            continue
+        if (m_w + 1) * (n_w + 1) > scfg.dag_max_state_cells:
+            solved_out.append(
+                _solve_window_fallback_on_slices(
+                    r_slice=ref_steps[r_lo_w:r_hi_w],
+                    b_slice=norm_frag.steps[b_lo_w:b_hi_w],
+                    anc_l_w=anc_l_w,
+                    anc_r_w=anc_r_w,
+                    kept_tup=kept_tup,
+                    is_single_full=is_single_full,
+                    mh_w=bool(mh_w),
+                    fb_reason=f"cell_limit({(m_w + 1) * (n_w + 1)}>{scfg.dag_max_state_cells})",
+                    graph=graph,
+                    config=config,
+                )
+            )
+            continue
+
+        prob = WindowProblem(
+            ref_steps=tuple(ref_steps[r_lo_w:r_hi_w]),
+            branch_steps=tuple(norm_frag.steps[b_lo_w:b_hi_w]),
+            nodes=graph.nodes,
+            ref_rank_offset=r_lo_w,
+            ref_bp_offset=graph.ref_step_ranges[anc_l_w][1],
+        )
+        w_res = solve_window_dag(prob, scfg)
+        if w_res.fallback_reason is not None:
+            solved_out.append(
+                _solve_window_fallback_on_slices(
+                    r_slice=prob.ref_steps,
+                    b_slice=prob.branch_steps,
+                    anc_l_w=anc_l_w,
+                    anc_r_w=anc_r_w,
+                    kept_tup=kept_tup,
+                    is_single_full=is_single_full,
+                    mh_w=bool(mh_w),
+                    fb_reason=w_res.fallback_reason,
+                    graph=graph,
+                    config=config,
+                )
+            )
+            continue
+        solved_out.append(
+            _SolvedContigWindow(
+                anc_l=anc_l_w,
+                anc_r=anc_r_w,
+                member_tdev_indices=kept_tup,
+                is_single_full_tdev=is_single_full,
+                win_has_mh=bool(mh_w),
+                fallback_reason=None,
+                unambiguous_cnvs=w_res.unambiguous_cnvs,
+                subthreshold_cnvs=w_res.subthreshold_cnvs,
+                ambiguous_cnv_loci=w_res.ambiguous_cnv_loci,
+                unambiguous_dels=w_res.unambiguous_dels,
+                has_del_ambiguity=w_res.has_del_ambiguity,
+                equal_copy_spans=w_res.equal_copy_spans,
+                non_preserved_ref_bp_ivs=w_res.non_preserved_ref_bp_ivs,
+                matched_1to1_ranks=w_res.matched_1to1_ranks,
+                internal_ins_ranks=w_res.internal_ins_ranks,
+                unmatched_ins_node_ids=w_res.unmatched_ins_node_ids,
+            )
+        )
+
+    return solved_out, tuple(sorted(micro_ins))
 
 
 _STAGE4_FORK_CTX: _Stage4ForkContext | None = None
@@ -3892,6 +6523,7 @@ def _analyze_single_normal_fragment(
     pending_unanchored_unresolved: list[tuple[StepProvenance, str]] = []
     large_jump_devs: list[tuple[tuple[int, int], DeviationSegment]] = []
     terminal_devs: list[tuple[tuple[int, int], DeviationSegment]] = []
+    all_normal_subdevs: list[tuple[int, int, int, int, bool, int]] = []
 
     for dev in raw_devs:
         if dev.is_unanchored_start or dev.is_unanchored_end:
@@ -3999,25 +6631,49 @@ def _analyze_single_normal_fragment(
                             if not has_uniq_ref:
                                 r_slice_c = ref_steps._codes[ta + 1 : tb]
                                 t_slice_c = tdev.branch_steps._codes
-                                same_tokens = (
-                                    (ta + 1 < tb)
-                                    and (int(t_nids.shape[0]) > 0)
+                                keep_sub_tdev = False
+                                if (
+                                    ta + 1 < tb
+                                    and int(t_nids.shape[0]) > 0
                                     and (
-                                        int(t_slice_c.min())
-                                        == int(r_slice_c.min())
+                                        int(r_slice_c.shape[0]) >= 2
+                                        or int(t_slice_c.shape[0]) >= 2
                                     )
-                                    and (
-                                        int(t_slice_c.max())
-                                        == int(r_slice_c.max())
+                                ):
+                                    r_u_c, r_cnt_c = np.unique(
+                                        r_slice_c, return_counts=True
                                     )
-                                    and bool(
-                                        np.array_equal(
-                                            np.unique(t_slice_c),
-                                            np.unique(r_slice_c),
+                                    t_u_c, t_cnt_c = np.unique(
+                                        t_slice_c, return_counts=True
+                                    )
+                                    keep_sub_tdev = (
+                                        bool(np.array_equal(t_u_c, r_u_c))
+                                        or bool(
+                                            np.any(
+                                                np.isin(
+                                                    r_u_c[r_cnt_c >= 2], t_u_c
+                                                )
+                                            )
+                                        )
+                                        or bool(
+                                            np.any(
+                                                np.isin(
+                                                    t_u_c[t_cnt_c >= 2], r_u_c
+                                                )
+                                            )
                                         )
                                     )
-                                )
-                                if not same_tokens:
+                                if not keep_sub_tdev:
+                                    all_normal_subdevs.append(
+                                        (
+                                            ta,
+                                            tb,
+                                            tdev.branch_start_idx,
+                                            tdev.branch_end_idx,
+                                            bool(tdev.multi_hit_nodes),
+                                            -1,
+                                        )
+                                    )
                                     continue
                     else:
                         t_alt_bp = sum(
@@ -4032,21 +6688,47 @@ def _analyze_single_normal_fragment(
                             )
                             if not has_uniq_ref:
                                 r_slice_steps = ref_steps[ta + 1 : tb]
-                                same_tokens = (
-                                    (ta + 1 < tb)
+                                keep_sub_tdev_s = False
+                                if (
+                                    ta + 1 < tb
                                     and bool(tdev.branch_steps)
-                                    and {
-                                        (st.node_id, st.orient)
-                                        for st in tdev.branch_steps
-                                        if _is_full_step(st)
-                                    }
-                                    == {
+                                    and (
+                                        len(r_slice_steps) >= 2
+                                        or len(tdev.branch_steps) >= 2
+                                    )
+                                ):
+                                    r_tok_cnt = collections.Counter(
                                         (st.node_id, st.orient)
                                         for st in r_slice_steps
                                         if _is_full_step(st)
-                                    }
-                                )
-                                if not same_tokens:
+                                    )
+                                    t_tok_cnt = collections.Counter(
+                                        (st.node_id, st.orient)
+                                        for st in tdev.branch_steps
+                                        if _is_full_step(st)
+                                    )
+                                    shared_toks = (
+                                        r_tok_cnt.keys() & t_tok_cnt.keys()
+                                    )
+                                    keep_sub_tdev_s = (
+                                        r_tok_cnt.keys() == t_tok_cnt.keys()
+                                        or any(
+                                            r_tok_cnt[tk] >= 2
+                                            or t_tok_cnt[tk] >= 2
+                                            for tk in shared_toks
+                                        )
+                                    )
+                                if not keep_sub_tdev_s:
+                                    all_normal_subdevs.append(
+                                        (
+                                            ta,
+                                            tb,
+                                            tdev.branch_start_idx,
+                                            tdev.branch_end_idx,
+                                            bool(tdev.multi_hit_nodes),
+                                            -1,
+                                        )
+                                    )
                                     continue
                 keep_prov = True
                 if (
@@ -4073,7 +6755,29 @@ def _analyze_single_normal_fragment(
                 det_tdev = tdev.detached(keep_provenance=keep_prov)
                 if for_ipc:
                     det_tdev = _strip_dev_node_lens(det_tdev, target_node_lens)
+                all_normal_subdevs.append(
+                    (
+                        ta,
+                        tb,
+                        tdev.branch_start_idx,
+                        tdev.branch_end_idx,
+                        bool(tdev.multi_hit_nodes),
+                        len(terminal_devs),
+                    )
+                )
                 terminal_devs.append(((ta, tb), det_tdev))
+
+    solved_windows, micro_ins_ranks = _solve_atomic_windows_for_fragment(
+        norm_frag=norm_frag,
+        ref_steps=ref_steps,
+        analysis=analysis,
+        main_chain=main_chain,
+        all_normal_subdevs=all_normal_subdevs,
+        terminal_devs=terminal_devs,
+        unnormalized_branch_ranges=inv_res.unnormalized_branch_ranges,
+        graph=graph,
+        config=config,
+    )
 
     empty_i32 = np.empty(0, dtype=np.int32)
     visit_counts_ipc: np.ndarray | dict[str, int] | None = None
@@ -4085,47 +6789,34 @@ def _analyze_single_normal_fragment(
                 k: 2 for k, v in visit_counts.items() if v > 1
             }
         analysis.node_visit_counts = {}
-        # Worker-private cleanup only: NEVER mutate shared input `frag.steps` or `frag.provenance._orig_codes`
-        if norm_frag is not frag:
-            if (
-                isinstance(norm_frag.steps, LazyStepTuple)
-                and norm_frag.steps._codes is not getattr(frag.steps, "_codes", None)
-            ):
-                norm_frag.steps._codes = empty_i32
-                norm_frag.steps._anchor_cache = None
-            if (
-                isinstance(norm_frag.provenance, LazyProvenanceTuple)
-                and norm_frag.provenance._orig_codes
-                is not getattr(frag.provenance, "_orig_codes", None)
-            ):
-                norm_frag.provenance._orig_codes = empty_i32
-        if not had_cum and isinstance(frag.provenance, LazyProvenanceTuple):
-            frag.provenance._cum_cache[0] = None
-    else:
-        if isinstance(norm_frag.steps, LazyStepTuple):
+
+    if norm_frag is not frag:
+        frag_steps_codes = getattr(frag.steps, "_codes", None)
+        frag_prov_codes = getattr(frag.provenance, "_orig_codes", None)
+        if (
+            isinstance(norm_frag.steps, LazyStepTuple)
+            and norm_frag.steps is not frag.steps
+            and norm_frag.steps._codes is not frag_steps_codes
+            and getattr(norm_frag.steps._codes, "base", None) is not frag_steps_codes
+            and norm_frag.steps._codes is not frag_prov_codes
+            and getattr(norm_frag.steps._codes, "base", None) is not frag_prov_codes
+        ):
             norm_frag.steps._codes = empty_i32
             norm_frag.steps._anchor_cache = None
         if isinstance(norm_frag.provenance, LazyProvenanceTuple):
             norm_frag.provenance._cum_cache[0] = None
-            if norm_frag.provenance._orig_codes is not getattr(
-                frag.provenance, "_orig_codes", None
+            if (
+                norm_frag.provenance is not frag.provenance
+                and norm_frag.provenance._orig_codes is not frag_prov_codes
+                and getattr(norm_frag.provenance._orig_codes, "base", None)
+                is not frag_prov_codes
+                and norm_frag.provenance._orig_codes is not frag_steps_codes
+                and getattr(norm_frag.provenance._orig_codes, "base", None)
+                is not frag_steps_codes
             ):
                 norm_frag.provenance._orig_codes = empty_i32
-        if isinstance(frag.provenance, LazyProvenanceTuple):
-            frag.provenance._cum_cache[0] = None
-            is_last_for_src = (
-                frag_idx + 1 == len(normal_fragments_sorted)
-                or normal_fragments_sorted[frag_idx + 1].src_path != frag.src_path
-            )
-            if isinstance(frag.steps, LazyStepTuple) and n_ref > 100_000:
-                if (
-                    frag.steps._codes is not frag.provenance._orig_codes
-                    or is_last_for_src
-                ):
-                    frag.steps._codes = empty_i32
-                    frag.steps._anchor_cache = None
-                if is_last_for_src:
-                    frag.provenance._orig_codes = empty_i32
+    if not had_cum and isinstance(frag.provenance, LazyProvenanceTuple):
+        frag.provenance._cum_cache[0] = None
 
     return _FragmentStage4Result(
         frag_idx=frag_idx,
@@ -4135,6 +6826,8 @@ def _analyze_single_normal_fragment(
         terminal_devs=terminal_devs,
         large_jump_devs=large_jump_devs,
         pending_unanchored_unresolved=pending_unanchored_unresolved,
+        solved_windows=solved_windows,
+        micro_ins_ranks=micro_ins_ranks,
     )
 
 
@@ -4413,6 +7106,7 @@ def _screen_and_solve_one_pair(
         keep_token_str = config.dedup_mode == "pan"
         for rep in sol.non_backbone_reps:
             rep.aligner = None
+            rep.short_aligner = None
             rep.member_occurrences = []
             rep.nested_choices_by_cand_id = {}
             rep.reconstructed_len_by_cand_id = {}
@@ -5977,13 +8671,6 @@ def run_chromosome_pipeline(
     """
     validate_build_config(config)
 
-    if (
-        isinstance(graph.links, CompactLinkSet)
-        and int(graph.links._canon_links.shape[0]) > 100_000
-    ):
-        graph.links._canon_links = np.empty(0, dtype=np.uint64)
-        graph.links._first_v = None
-
     t_pipe = time.monotonic()
     log_lines: list[str] = [
         f"INFO\tPanFlat build starting for chrom={graph.ref_chrom} "
@@ -6008,8 +8695,6 @@ def run_chromosome_pipeline(
         graph.alt_fragments,
         key=lambda f: (f.hap_id, f.src_path, f.base_offset),
     )
-    if len(graph.ref_fragment.steps) > 100_000:
-        object.__setattr__(graph, "alt_fragments", ())
     oriented_fragments: list[PathFragment] = []
     for frag in alt_sorted:
         oriented = orient_contig_top_level(frag, graph)
@@ -6017,13 +8702,6 @@ def run_chromosome_pipeline(
             log_lines.append(
                 f"INFO\tORIENT_CONTIG\thap={oriented.hap_id}\tsrc_path={oriented.src_path}\tsrc_strand=-"
             )
-            if (
-                len(graph.ref_fragment.steps) > 100_000
-                and isinstance(frag.steps, LazyStepTuple)
-                and isinstance(oriented.provenance, LazyProvenanceTuple)
-                and frag.steps._codes is not oriented.provenance._orig_codes
-            ):
-                frag.steps._codes = np.empty(0, dtype=np.int32)
         oriented_fragments.append(oriented)
 
     # 3. Partition fragments by centromere regions & process centromere mode (§3.8.1–3.8.5)
@@ -6127,6 +8805,10 @@ def run_chromosome_pipeline(
     large_jump_devs_by_pair: dict[
         tuple[int, int], list[tuple[_ContigAnalysis, DeviationSegment]]
     ] = collections.defaultdict(list)
+    solved_windows_by_contig: dict[int, list[_SolvedContigWindow]] = (
+        collections.defaultdict(list)
+    )
+    contig_micro_ins_ranks: dict[int, tuple[int, ...]] = {}
 
     force_fork = _force_fork_enabled()
     max_fork_workers = _resolve_max_fork_workers(config.threads)
@@ -6171,6 +8853,12 @@ def run_chromosome_pipeline(
             large_jump_devs_by_pair[lj_pair].append((analysis, lj_dev))
         for t_pair, t_dev in res.terminal_devs:
             terminal_devs_by_pair[t_pair].append((analysis, t_dev))
+
+        if res.micro_ins_ranks:
+            contig_micro_ins_ranks[analysis.contig_idx] = res.micro_ins_ranks
+
+        for sw in res.solved_windows:
+            solved_windows_by_contig[analysis.contig_idx].append(sw)
 
     if use_fork_s4:
         if (
@@ -6519,6 +9207,21 @@ def run_chromosome_pipeline(
         guard_pair: tuple[int, int] | None = None
         chain_unres_indices: list[int] = field(default_factory=list)
 
+    def _resolve_binary_event_allele_stats(
+        contig_calls: Mapping[str, Sequence[str]],
+        evidence_haps: Sequence[str],
+    ) -> tuple[dict[str, str], str, int, int]:
+        genotypes = _resolve_haplotype_genotypes(
+            graph.all_haplotypes, ref_hap_id, "0", contig_calls
+        )
+        resolved_carriers = sorted(h for h, g in genotypes.items() if g == "1")
+        exemplar_hap = (
+            resolved_carriers[0] if resolved_carriers else min(evidence_haps)
+        )
+        n_carrier = sum(1 for g in genotypes.values() if g not in ("0", "."))
+        n_called = sum(1 for g in genotypes.values() if g != ".")
+        return genotypes, exemplar_hap, n_carrier, n_called
+
     pending_events: list[_PendingNormalEvent] = []
     contigs_by_hap: dict[str, list[_ContigAnalysis]] = collections.defaultdict(list)
     for ca in contig_analyses:
@@ -6573,15 +9276,12 @@ def run_chromosome_pipeline(
                 else:
                     contig_calls[hap_id].append(".")
 
-        genotypes = _resolve_haplotype_genotypes(
-            graph.all_haplotypes, ref_hap_id, "0", contig_calls
+        genotypes, exemplar_hap, n_carrier, n_called = (
+            _resolve_binary_event_allele_stats(
+                contig_calls,
+                [ca.raw_fragment.hap_id for ca, _ in entries],
+            )
         )
-        carriers = sorted(h for h, g in genotypes.items() if g == "1")
-        if not carriers:
-            carriers = sorted({ca.raw_fragment.hap_id for ca, _ in entries})
-        n_carrier = sum(1 for g in genotypes.values() if g not in ("0", "."))
-        n_called = sum(1 for g in genotypes.values() if g != ".")
-        exemplar_hap = carriers[0]
         has_mh = any(ca.lis_multi_hit for ca, _ in entries)
         mh_tag = ",multi_hit=1" if has_mh else ""
         l_str = str(l_flank) if l_flank is not None else str(rmin)
@@ -6596,7 +9296,7 @@ def run_chromosome_pipeline(
             ref_start=ref_s,
             ref_end=ref_e,
             anchors=f"{l_str}..{r_str}",
-            alleles_str=f"1:len={span_len},src={exemplar_hap},n={len(carriers)}{mh_tag}",
+            alleles_str=f"1:len={span_len},src={exemplar_hap},n={n_carrier}{mh_tag}",
             n_carrier=n_carrier,
             n_called=n_called,
             region_id=".",
@@ -6654,15 +9354,12 @@ def run_chromosome_pipeline(
                 else:
                     contig_calls[hap_id].append(".")
 
-        genotypes = _resolve_haplotype_genotypes(
-            graph.all_haplotypes, ref_hap_id, "0", contig_calls
+        genotypes, exemplar_hap, n_carrier, n_called = (
+            _resolve_binary_event_allele_stats(
+                contig_calls,
+                [ca.raw_fragment.hap_id for ca, _ in lj_entries],
+            )
         )
-        carriers = sorted(h for h, g in genotypes.items() if g == "1")
-        if not carriers:
-            carriers = sorted({ca.raw_fragment.hap_id for ca, _ in lj_entries})
-        n_carrier = sum(1 for g in genotypes.values() if g not in ("0", "."))
-        n_called = sum(1 for g in genotypes.values() if g != ".")
-        exemplar_hap = carriers[0]
         has_mh = any(bool(dev.multi_hit_nodes) for _, dev in lj_entries)
         mh_tag = ",multi_hit=1" if has_mh else ""
 
@@ -6675,7 +9372,7 @@ def run_chromosome_pipeline(
             ref_start=ref_s,
             ref_end=ref_e,
             anchors=f"{rank_a}..{rank_b}",
-            alleles_str=f"1:len={span_len},src={exemplar_hap},n={len(carriers)}{mh_tag}",
+            alleles_str=f"1:len={span_len},src={exemplar_hap},n={n_carrier}{mh_tag}",
             n_carrier=n_carrier,
             n_called=n_called,
             region_id=".",
@@ -6690,6 +9387,227 @@ def run_chromosome_pipeline(
                 chain_unres_indices=lj_unres_idxs,
             )
         )
+
+    def _build_cnv_alleles_str(
+        cnv_gt: dict[str, str],
+        k_ref: int,
+        unit_bp: int,
+        unit_str: str,
+        evidence_k_hap_pairs: Sequence[tuple[int, str]],
+        mh_tag: str,
+    ) -> tuple[str, int, int]:
+        n_car = sum(1 for g in cnv_gt.values() if g not in (".", str(k_ref)))
+        n_cal = sum(1 for g in cnv_gt.values() if g != ".")
+        resolved_haps_by_k: dict[int, list[str]] = collections.defaultdict(list)
+        for h_id, g_val in sorted(cnv_gt.items()):
+            if g_val not in (".", str(k_ref)):
+                resolved_haps_by_k[int(g_val)].append(h_id)
+        fallback_haps_by_k: dict[int, list[str]] = collections.defaultdict(list)
+        for k_val, h_id in evidence_k_hap_pairs:
+            fallback_haps_by_k[k_val].append(h_id)
+        all_k_vals = sorted(
+            set(resolved_haps_by_k.keys()) | set(fallback_haps_by_k.keys()),
+            key=lambda kv: (-len(resolved_haps_by_k.get(kv, ())), kv),
+        )
+        allele_parts: list[str] = []
+        for a_i, k_val in enumerate(all_k_vals, start=1):
+            r_list = resolved_haps_by_k.get(k_val, [])
+            src_hap = (
+                r_list[0]
+                if r_list
+                else min(fallback_haps_by_k[k_val])
+            )
+            allele_parts.append(
+                f"{a_i}:len={k_val * unit_bp},src={src_hap},n={len(r_list)},"
+                f"unit={unit_str},k_ref={k_ref},k_alt={k_val}{mh_tag}"
+            )
+        return ";".join(allele_parts), n_car, n_cal
+
+    @dataclass(slots=True)
+    class _AggregatedCNVLocus:
+        k_ref: int
+        unit_bp: int
+        has_threshold_obs: bool = False
+        has_multi_hit: bool = False
+        contig_k_obs: dict[int, set[int]] = field(
+            default_factory=lambda: collections.defaultdict(set)
+        )
+        evidence_k_hap_pairs: list[tuple[int, str]] = field(default_factory=list)
+
+    aggregated_cnv_loci: dict[
+        tuple[int, int, tuple[tuple[str, str], ...]], _AggregatedCNVLocus
+    ] = {}
+
+    non_preserved_bp_by_contig: dict[int, list[tuple[int, int]]] = (
+        collections.defaultdict(list)
+    )
+
+    def _record_cnv_observation(
+        cnv_key: tuple[int, int, tuple[tuple[str, str], ...]],
+        *,
+        k_ref: int,
+        unit_bp: int,
+        contig_idx: int,
+        hap_id: str,
+        k_alt: int,
+        has_mh: bool,
+        passes_threshold: bool,
+    ) -> None:
+        locus = aggregated_cnv_loci.get(cnv_key)
+        if locus is None:
+            locus = _AggregatedCNVLocus(k_ref=k_ref, unit_bp=unit_bp)
+            aggregated_cnv_loci[cnv_key] = locus
+        locus.contig_k_obs[contig_idx].add(k_alt)
+        if has_mh and k_alt != k_ref:
+            locus.has_multi_hit = True
+        if passes_threshold:
+            locus.has_threshold_obs = True
+            locus.evidence_k_hap_pairs.append((k_alt, hap_id))
+            if k_alt < k_ref:
+                c_r_lo, c_r_hi, _ = cnv_key
+                non_preserved_bp_by_contig[contig_idx].append(
+                    (
+                        graph.ref_step_ranges[c_r_lo][0],
+                        graph.ref_step_ranges[c_r_hi - 1][1],
+                    )
+                )
+
+    @dataclass(slots=True)
+    class _AggregatedDELLocus:
+        anc_lo: int
+        anc_hi: int
+        carrier_contigs: set[int] = field(default_factory=set)
+        evidence_haps: list[str] = field(default_factory=list)
+        has_multi_hit: bool = False
+
+    aggregated_del_loci: dict[tuple[int, int], _AggregatedDELLocus] = {}
+    contig_ambig_cnv_loci: dict[
+        int, set[tuple[int, int, tuple[tuple[str, str], ...]]]
+    ] = collections.defaultdict(set)
+    contig_eq_cnv_spans: dict[
+        int, set[tuple[int, int, tuple[tuple[str, str], ...], int]]
+    ] = collections.defaultdict(set)
+    matched_win_ranks_by_contig: dict[int, set[int]] = collections.defaultdict(
+        set
+    )
+    ambig_del_spans_by_contig: dict[int, list[tuple[int, int]]] = (
+        collections.defaultdict(list)
+    )
+
+    def _enclosing_ref_step_span(
+        d_lo: int, d_hi: int, abs_s: int, abs_e: int
+    ) -> tuple[int, int]:
+        if graph._ref_cum_offsets is not None:
+            cum = graph._ref_cum_offsets
+            sub = cum[d_lo : d_hi + 1]
+            r_lo = d_lo + max(
+                0, int(np.searchsorted(sub, abs_s, side="right")) - 1
+            )
+            r_lo = min(r_lo, d_hi - 1)
+            r_hi = d_lo + int(np.searchsorted(sub, abs_e, side="left"))
+            r_hi = max(r_lo + 1, min(d_hi, r_hi))
+            return r_lo, r_hi
+        r_lo = d_lo
+        while r_lo + 1 < d_hi and graph.ref_step_ranges[r_lo + 1][0] <= abs_s:
+            r_lo += 1
+        r_hi = r_lo + 1
+        while r_hi < d_hi and graph.ref_step_ranges[r_hi - 1][1] < abs_e:
+            r_hi += 1
+        return r_lo, r_hi
+
+    def _record_del_observation(
+        d_s: int,
+        d_e: int,
+        anc_lo: int,
+        anc_hi: int,
+        contig_idx: int,
+        hap_id: str,
+        has_mh: bool,
+    ) -> None:
+        d_loc = aggregated_del_loci.get((d_s, d_e))
+        if d_loc is None:
+            d_loc = _AggregatedDELLocus(anc_lo=anc_lo, anc_hi=anc_hi)
+            aggregated_del_loci[(d_s, d_e)] = d_loc
+        else:
+            d_loc.anc_lo = min(d_loc.anc_lo, anc_lo)
+            d_loc.anc_hi = max(d_loc.anc_hi, anc_hi)
+        d_loc.carrier_contigs.add(contig_idx)
+        d_loc.evidence_haps.append(hap_id)
+        if has_mh:
+            d_loc.has_multi_hit = True
+        non_preserved_bp_by_contig[contig_idx].append((d_s, d_e))
+
+    # Ingest per-contig threshold-passing normalized inversion spans and all solved
+    # atomic competition windows (both DAG-solved and self-contained fallback-solved)
+    for ca_sw in contig_analyses:
+        c_idx_sw = ca_sw.contig_idx
+        hap_sw = ca_sw.raw_fragment.hap_id
+        for n_lo_inv, n_hi_inv in ca_sw.normalized_inv_rank_spans:
+            inv_s_bp = graph.ref_step_ranges[n_lo_inv][0]
+            inv_e_bp = graph.ref_step_ranges[n_hi_inv][1]
+            if (inv_e_bp - inv_s_bp) >= config.min_sv_len:
+                non_preserved_bp_by_contig[c_idx_sw].append(
+                    (inv_s_bp, inv_e_bp)
+                )
+        for sw in solved_windows_by_contig.get(c_idx_sw, ()):
+            contig_eq_cnv_spans[c_idx_sw].update(sw.equal_copy_spans)
+            matched_win_ranks_by_contig[c_idx_sw].update(sw.matched_1to1_ranks)
+            non_preserved_bp_by_contig[c_idx_sw].extend(
+                sw.non_preserved_ref_bp_ivs
+            )
+            for c_obs in sw.unambiguous_cnvs:
+                has_mh_cnv = (
+                    sw.win_has_mh
+                    if (
+                        sw.is_single_full_tdev
+                        and sw.anc_l + 1 == c_obs.r_lo
+                        and sw.anc_r == c_obs.r_hi
+                    )
+                    else (sw.win_has_mh or ca_sw.lis_multi_hit)
+                )
+                _record_cnv_observation(
+                    (c_obs.r_lo, c_obs.r_hi, c_obs.unit_tokens),
+                    k_ref=c_obs.k_ref,
+                    unit_bp=c_obs.unit_bp,
+                    contig_idx=c_idx_sw,
+                    hap_id=hap_sw,
+                    k_alt=c_obs.k_alt,
+                    has_mh=has_mh_cnv,
+                    passes_threshold=c_obs.is_sv_cnv,
+                )
+            for sub_obs in sw.subthreshold_cnvs:
+                _record_cnv_observation(
+                    (sub_obs.r_lo, sub_obs.r_hi, sub_obs.unit_tokens),
+                    k_ref=sub_obs.k_ref,
+                    unit_bp=sub_obs.unit_bp,
+                    contig_idx=c_idx_sw,
+                    hap_id=hap_sw,
+                    k_alt=sub_obs.k_alt,
+                    has_mh=(sw.win_has_mh or ca_sw.lis_multi_hit),
+                    passes_threshold=False,
+                )
+            for amb_k in sw.ambiguous_cnv_loci:
+                contig_ambig_cnv_loci[c_idx_sw].add(amb_k)
+            for d_s, d_e in sw.unambiguous_dels:
+                r_lo_d, r_hi_d = _enclosing_ref_step_span(
+                    sw.anc_l + 1, max(sw.anc_l + 1, sw.anc_r), d_s, d_e
+                )
+                _record_del_observation(
+                    d_s,
+                    d_e,
+                    r_lo_d - 1,
+                    r_hi_d,
+                    c_idx_sw,
+                    hap_sw,
+                    sw.win_has_mh or ca_sw.lis_multi_hit,
+                )
+            if sw.has_del_ambiguity:
+                ambig_del_spans_by_contig[c_idx_sw].append(
+                    (
+                        graph.ref_step_ranges[sw.anc_l][1],
+                        graph.ref_step_ranges[sw.anc_r][0],
+                    )
+                )
 
     # 6c. Terminal normal groups G(a, b): DUP_TRA, CNV, DEL, and INS
     # Precompute per-contig sorted disqualifying terminal sub-deviation spans for §5.2 INS genotyping
@@ -6839,14 +9757,10 @@ def run_chromosome_pipeline(
                         dt_calls[hap_id].append("0")
                     else:
                         dt_calls[hap_id].append(".")
-            dt_gt = _resolve_haplotype_genotypes(
-                graph.all_haplotypes, ref_hap_id, "0", dt_calls
+            dt_gt, dt_src_hap, n_car, n_cal = _resolve_binary_event_allele_stats(
+                dt_calls,
+                [ca.raw_fragment.hap_id for ca, _ in dup_tra_entries],
             )
-            dt_carriers = sorted(h for h, g in dt_gt.items() if g == "1")
-            if not dt_carriers:
-                dt_carriers = sorted({ca.raw_fragment.hap_id for ca, _ in dup_tra_entries})
-            n_car = sum(1 for g in dt_gt.values() if g not in ("0", "."))
-            n_cal = sum(1 for g in dt_gt.values() if g != ".")
             has_mh = any(bool(dev.multi_hit_nodes) for _, dev in dup_tra_entries)
             mh_tag = ",multi_hit=1" if has_mh else ""
             dt_ev = SVEvent(
@@ -6858,7 +9772,7 @@ def run_chromosome_pipeline(
                 ref_start=ref_s_open,
                 ref_end=ref_e_open,
                 anchors=f"{rank_a}..{rank_b}",
-                alleles_str=f"1:len={ref_e_open - ref_s_open},src={dt_carriers[0]},n={len(dt_carriers)}{mh_tag}",
+                alleles_str=f"1:len={ref_e_open - ref_s_open},src={dt_src_hap},n={n_car}{mh_tag}",
                 n_carrier=n_car,
                 n_called=n_cal,
                 region_id=".",
@@ -6873,465 +9787,7 @@ def run_chromosome_pipeline(
                 )
             )
 
-        # (ii) Pre-folding Canonical CNV & DEL evaluation on B(a, b)
-        if b_slice_steps:
-            full_cnv_calls: list[tuple[_ContigAnalysis, DeviationSegment, CNVCall]] = []
-            full_cnv_dev_indices: set[int] = set()
-            for d_idx, (ca, dev) in enumerate(devs_at_pair):
-                cnv_c = detect_canonical_cnv(
-                    b_slice_steps,
-                    dev.branch_steps,
-                    graph.nodes,
-                    config.min_sv_len,
-                )
-                if cnv_c is not None:
-                    full_cnv_calls.append((ca, dev, cnv_c))
-                    full_cnv_dev_indices.add(d_idx)
-
-            emitted_full_cnv_keys: set[
-                tuple[int, int, tuple[tuple[str, str], ...]]
-            ] = set()
-            if full_cnv_calls:
-                first_cnv = full_cnv_calls[0][2]
-                target_u = first_cnv.unit_tokens
-                k_ref = first_cnv.k_ref
-                unit_bp = first_cnv.unit_bp
-                emitted_full_cnv_keys.add((rank_a + 1, rank_b, target_u))
-
-                dev_by_contig_id = {ca.contig_idx: dev for ca, dev in devs_at_pair}
-                cnv_calls_by_hap: dict[str, list[str]] = collections.defaultdict(list)
-                for hap_id, ca_list in contigs_by_hap.items():
-                    for ca in ca_list:
-                        if ca.contig_idx in dev_by_contig_id:
-                            d_seg = dev_by_contig_id[ca.contig_idx]
-                            p_alt = _extract_full_period(d_seg.branch_steps)
-                            if p_alt is not None and p_alt[0] == target_u:
-                                cnv_calls_by_hap[hap_id].append(str(p_alt[1]))
-                            else:
-                                cnv_calls_by_hap[hap_id].append(".")
-                        elif _contig_covers_anchor_pair(ca, rank_a, rank_b) and all(
-                            r in ca.covered_ranks for r in range(rank_a + 1, rank_b)
-                        ):
-                            cnv_calls_by_hap[hap_id].append(str(k_ref))
-                        else:
-                            cnv_calls_by_hap[hap_id].append(".")
-
-                cnv_gt = _resolve_haplotype_genotypes(
-                    graph.all_haplotypes, ref_hap_id, str(k_ref), cnv_calls_by_hap
-                )
-                n_car = sum(
-                    1 for g in cnv_gt.values() if g not in (".", str(k_ref))
-                )
-                n_cal = sum(1 for g in cnv_gt.values() if g != ".")
-                has_mh = any(bool(dev.multi_hit_nodes) for _, dev, _ in full_cnv_calls)
-                mh_tag = ",multi_hit=1" if has_mh else ""
-                unit_str = ",".join(f"{nid}{o}" for nid, o in target_u)
-                alt_counts: dict[int, list[str]] = collections.defaultdict(list)
-                for h_id, g_val in sorted(cnv_gt.items()):
-                    if g_val not in (".", str(k_ref)):
-                        alt_counts[int(g_val)].append(h_id)
-                if not alt_counts:
-                    alt_counts[first_cnv.k_alt].append(
-                        full_cnv_calls[0][0].raw_fragment.hap_id
-                    )
-                allele_parts: list[str] = []
-                for a_i, (k_val, h_list) in enumerate(
-                    sorted(alt_counts.items(), key=lambda x: (-len(x[1]), x[0])),
-                    start=1,
-                ):
-                    allele_parts.append(
-                        f"{a_i}:len={k_val * unit_bp},src={h_list[0]},n={len(h_list)},"
-                        f"unit={unit_str},k_ref={k_ref},k_alt={k_val}{mh_tag}"
-                    )
-
-                cnv_ev = SVEvent(
-                    chrom=graph.ref_chrom,
-                    pan_start=0,
-                    pan_end=0,
-                    event_id="",
-                    event_type="CNV",
-                    ref_start=ref_s_open,
-                    ref_end=ref_e_open,
-                    anchors=f"{rank_a}..{rank_b}",
-                    alleles_str=";".join(allele_parts),
-                    n_carrier=n_car,
-                    n_called=n_cal,
-                    region_id=".",
-                    genotypes=cnv_gt,
-                    pieces=(),
-                )
-                pending_events.append(
-                    _PendingNormalEvent(
-                        locus_start=ref_s_open,
-                        locus_end=ref_e_open,
-                        event=cnv_ev,
-                    )
-                )
-
-            del_intervals: dict[
-                tuple[int, int], list[tuple[_ContigAnalysis, DeviationSegment]]
-            ] = collections.defaultdict(list)
-            partial_cnv_intervals: dict[
-                tuple[int, int, tuple[tuple[str, str], ...]],
-                list[tuple[_ContigAnalysis, DeviationSegment, CNVCall]],
-            ] = collections.defaultdict(list)
-
-            is_fast_b = (
-                isinstance(b_slice_steps, LazyStepTuple)
-                and graph._ref_cum_offsets is not None
-            )
-            if is_fast_b:
-                assert isinstance(b_slice_steps, LazyStepTuple)
-                assert graph._ref_cum_offsets is not None
-                b_codes_abs = np.abs(b_slice_steps._codes)
-                b_u_nids = np.unique(b_codes_abs)
-                ref_cum = graph._ref_cum_offsets
-            else:
-                b_codes_abs = np.empty(0, dtype=np.int32)
-                b_u_nids = np.empty(0, dtype=np.int32)
-                ref_cum = np.empty(0, dtype=np.int64)
-
-            b_nids_str: set[str] | None = None
-
-            for d_idx, (ca, dev) in enumerate(devs_at_pair):
-                if d_idx in full_cnv_dev_indices or _shares_canonical_tandem_unit(
-                    b_slice_steps, dev.branch_steps
-                ):
-                    continue
-
-                if is_fast_b and isinstance(dev.branch_steps, LazyStepTuple):
-                    assert isinstance(b_slice_steps, LazyStepTuple)
-                    br_codes_abs = np.abs(dev.branch_steps._codes)
-                    br_u_nids = np.unique(br_codes_abs)
-                    shared_int = np.intersect1d(
-                        b_u_nids, br_u_nids, assume_unique=True
-                    )
-                    if int(shared_int.shape[0]) == 0:
-                        del_bp = ref_e_open - ref_s_open
-                        if del_bp >= config.min_sv_len:
-                            del_intervals[(rank_a + 1, rank_b)].append(
-                                (ca, dev)
-                            )
-                    else:
-                        b_is_shared = np.isin(b_codes_abs, shared_int)
-                        unsh_rel = np.flatnonzero(~b_is_shared)
-                        if int(unsh_rel.shape[0]) > 0:
-                            gaps_u = np.flatnonzero(np.diff(unsh_rel) > 1)
-                            n_u_runs = int(gaps_u.shape[0]) + 1
-                            u_starts = np.empty(n_u_runs, dtype=np.int32)
-                            u_ends = np.empty(n_u_runs, dtype=np.int32)
-                            u_starts[0] = unsh_rel[0]
-                            if int(gaps_u.shape[0]) > 0:
-                                u_starts[1:] = unsh_rel[gaps_u + 1]
-                                u_ends[:-1] = unsh_rel[gaps_u] + 1
-                            u_ends[-1] = unsh_rel[-1] + 1
-                            for u_s_rel, u_e_rel in zip(
-                                u_starts.tolist(), u_ends.tolist()
-                            ):
-                                d_lo = rank_a + 1 + u_s_rel
-                                d_hi = rank_a + 1 + u_e_rel
-                                if (
-                                    int(ref_cum[d_hi]) - int(ref_cum[d_lo])
-                                    >= config.min_sv_len
-                                ):
-                                    del_intervals[(d_lo, d_hi)].append(
-                                        (ca, dev)
-                                    )
-
-                        sh_rel = np.flatnonzero(b_is_shared)
-                        n_sh = int(sh_rel.shape[0])
-                        if (
-                            n_sh > 0
-                            and int(sh_rel[-1]) - int(sh_rel[0]) + 1 == n_sh
-                        ):
-                            b_sh_lazy = LazyStepTuple(
-                                b_slice_steps._codes[
-                                    int(sh_rel[0]) : int(sh_rel[-1]) + 1
-                                ]
-                            )
-                            br_is_sh = np.isin(br_codes_abs, shared_int)
-                            br_sh_rel = np.flatnonzero(br_is_sh)
-                            n_br_sh = int(br_sh_rel.shape[0])
-                            if (
-                                n_br_sh > 0
-                                and int(br_sh_rel[-1]) - int(br_sh_rel[0]) + 1
-                                == n_br_sh
-                            ):
-                                br_sh_lazy = LazyStepTuple(
-                                    dev.branch_steps._codes[
-                                        int(br_sh_rel[0]) : int(br_sh_rel[-1]) + 1
-                                    ]
-                                )
-                                sh_cnv = detect_canonical_cnv(
-                                    b_sh_lazy,
-                                    br_sh_lazy,
-                                    graph.nodes,
-                                    config.min_sv_len,
-                                )
-                                if sh_cnv is not None:
-                                    p_key = (
-                                        rank_a + 1 + int(sh_rel[0]),
-                                        rank_a + 1 + int(sh_rel[-1]) + 1,
-                                        sh_cnv.unit_tokens,
-                                    )
-                                    if p_key not in emitted_full_cnv_keys:
-                                        partial_cnv_intervals[p_key].append(
-                                            (ca, dev, sh_cnv)
-                                        )
-                else:
-                    if b_nids_str is None:
-                        if isinstance(b_slice_steps, LazyStepTuple):
-                            b_nids_str = {
-                                str(x)
-                                for x in np.unique(
-                                    np.abs(b_slice_steps._codes)
-                                ).tolist()
-                            }
-                        else:
-                            b_nids_str = {
-                                st.node_id
-                                for st in b_slice_steps
-                                if _is_full_step(st)
-                            }
-
-                    if isinstance(dev.branch_steps, LazyStepTuple):
-                        br_nids = {
-                            str(x)
-                            for x in np.unique(
-                                np.abs(dev.branch_steps._codes)
-                            ).tolist()
-                        }
-                    else:
-                        br_nids = {
-                            st.node_id
-                            for st in dev.branch_steps
-                            if _is_full_step(st)
-                        }
-                    shared_nids = b_nids_str & br_nids
-
-                    if not shared_nids:
-                        del_bp = ref_e_open - ref_s_open
-                        if del_bp >= config.min_sv_len:
-                            del_intervals[(rank_a + 1, rank_b)].append(
-                                (ca, dev)
-                            )
-                    else:
-                        cur_del_start: int | None = None
-                        for offset_idx, b_st in enumerate(b_slice_steps):
-                            r_step = rank_a + 1 + offset_idx
-                            if b_st.node_id not in shared_nids:
-                                if cur_del_start is None:
-                                    cur_del_start = r_step
-                            else:
-                                if cur_del_start is not None:
-                                    d_s = graph.ref_step_ranges[
-                                        cur_del_start
-                                    ][0]
-                                    d_e = graph.ref_step_ranges[
-                                        r_step - 1
-                                    ][1]
-                                    if d_e - d_s >= config.min_sv_len:
-                                        del_intervals[
-                                            (cur_del_start, r_step)
-                                        ].append((ca, dev))
-                                    cur_del_start = None
-                        if cur_del_start is not None:
-                            d_s = graph.ref_step_ranges[cur_del_start][0]
-                            d_e = graph.ref_step_ranges[rank_b - 1][1]
-                            if d_e - d_s >= config.min_sv_len:
-                                del_intervals[
-                                    (cur_del_start, rank_b)
-                                ].append((ca, dev))
-
-                        b_shared_indices = [
-                            rank_a + 1 + i
-                            for i, st in enumerate(b_slice_steps)
-                            if st.node_id in shared_nids
-                        ]
-                        if (
-                            b_shared_indices
-                            and b_shared_indices[-1]
-                            - b_shared_indices[0]
-                            + 1
-                            == len(b_shared_indices)
-                        ):
-                            br_shared_indices = [
-                                i
-                                for i, st in enumerate(dev.branch_steps)
-                                if _is_full_step(st)
-                                and st.node_id in shared_nids
-                            ]
-                            if (
-                                br_shared_indices
-                                and br_shared_indices[-1]
-                                - br_shared_indices[0]
-                                + 1
-                                == len(br_shared_indices)
-                            ):
-                                b_sh_steps = [
-                                    st
-                                    for st in b_slice_steps
-                                    if st.node_id in shared_nids
-                                ]
-                                br_sh_steps = list(
-                                    dev.branch_steps[
-                                        br_shared_indices[0] : br_shared_indices[
-                                            -1
-                                        ]
-                                        + 1
-                                    ]
-                                )
-                                sh_cnv = detect_canonical_cnv(
-                                    b_sh_steps,
-                                    br_sh_steps,
-                                    graph.nodes,
-                                    config.min_sv_len,
-                                )
-                                if sh_cnv is not None:
-                                    p_key = (
-                                        b_shared_indices[0],
-                                        b_shared_indices[-1] + 1,
-                                        sh_cnv.unit_tokens,
-                                    )
-                                    if p_key not in emitted_full_cnv_keys:
-                                        partial_cnv_intervals[p_key].append(
-                                            (ca, dev, sh_cnv)
-                                        )
-
-            for (del_r_lo, del_r_hi), del_entries in sorted(
-                del_intervals.items()
-            ):
-                d_ref_s = graph.ref_step_ranges[del_r_lo][0]
-                d_ref_e = graph.ref_step_ranges[del_r_hi - 1][1]
-                d_len = d_ref_e - d_ref_s
-                del_contig_ids = {ca.contig_idx for ca, _ in del_entries}
-                del_calls: dict[str, list[str]] = collections.defaultdict(list)
-                for hap_id, ca_list in contigs_by_hap.items():
-                    for ca in ca_list:
-                        if ca.contig_idx in del_contig_ids:
-                            del_calls[hap_id].append("1")
-                        elif _contig_covers_anchor_pair(ca, rank_a, rank_b):
-                            del_calls[hap_id].append("0")
-                        else:
-                            del_calls[hap_id].append(".")
-                del_gt = _resolve_haplotype_genotypes(
-                    graph.all_haplotypes, ref_hap_id, "0", del_calls
-                )
-                del_carriers = sorted(h for h, g in del_gt.items() if g == "1")
-                if not del_carriers:
-                    del_carriers = sorted(
-                        {ca.raw_fragment.hap_id for ca, _ in del_entries}
-                    )
-                n_car = sum(1 for g in del_gt.values() if g not in ("0", "."))
-                n_cal = sum(1 for g in del_gt.values() if g != ".")
-                has_mh = any(
-                    bool(dev.multi_hit_nodes) or ca.lis_multi_hit
-                    for ca, dev in del_entries
-                )
-                mh_tag = ",multi_hit=1" if has_mh else ""
-                del_ev = SVEvent(
-                    chrom=graph.ref_chrom,
-                    pan_start=0,
-                    pan_end=0,
-                    event_id="",
-                    event_type="DEL",
-                    ref_start=d_ref_s,
-                    ref_end=d_ref_e,
-                    anchors=f"{del_r_lo - 1}..{del_r_hi}",
-                    alleles_str=f"1:len={d_len},src={del_carriers[0]},n={len(del_carriers)}{mh_tag}",
-                    n_carrier=n_car,
-                    n_called=n_cal,
-                    region_id=".",
-                    genotypes=del_gt,
-                    pieces=(),
-                )
-                pending_events.append(
-                    _PendingNormalEvent(
-                        locus_start=d_ref_s,
-                        locus_end=d_ref_e,
-                        event=del_ev,
-                    )
-                )
-
-            for (
-                cnv_r_lo,
-                cnv_r_hi,
-                u_toks,
-            ), p_cnv_entries in sorted(partial_cnv_intervals.items()):
-                c_ref_s = graph.ref_step_ranges[cnv_r_lo][0]
-                c_ref_e = graph.ref_step_ranges[cnv_r_hi - 1][1]
-                first_c = p_cnv_entries[0][2]
-                k_ref = first_c.k_ref
-                unit_bp = first_c.unit_bp
-                carrier_map = {
-                    ca.contig_idx: c_call.k_alt for ca, _, c_call in p_cnv_entries
-                }
-                p_cnv_calls: dict[str, list[str]] = collections.defaultdict(list)
-                for hap_id, ca_list in contigs_by_hap.items():
-                    for ca in ca_list:
-                        if ca.contig_idx in carrier_map:
-                            p_cnv_calls[hap_id].append(str(carrier_map[ca.contig_idx]))
-                        elif _contig_covers_anchor_pair(ca, rank_a, rank_b) and all(
-                            r in ca.covered_ranks for r in range(cnv_r_lo, cnv_r_hi)
-                        ):
-                            p_cnv_calls[hap_id].append(str(k_ref))
-                        else:
-                            p_cnv_calls[hap_id].append(".")
-                p_cnv_gt = _resolve_haplotype_genotypes(
-                    graph.all_haplotypes, ref_hap_id, str(k_ref), p_cnv_calls
-                )
-                n_car = sum(
-                    1 for g in p_cnv_gt.values() if g not in (".", str(k_ref))
-                )
-                n_cal = sum(1 for g in p_cnv_gt.values() if g != ".")
-                has_mh = any(
-                    bool(dev.multi_hit_nodes) or ca.lis_multi_hit
-                    for ca, dev, _ in p_cnv_entries
-                )
-                mh_tag = ",multi_hit=1" if has_mh else ""
-                unit_str = ",".join(f"{nid}{o}" for nid, o in u_toks)
-                p_alt_counts: dict[int, list[str]] = collections.defaultdict(list)
-                for h_id, g_val in sorted(p_cnv_gt.items()):
-                    if g_val not in (".", str(k_ref)):
-                        p_alt_counts[int(g_val)].append(h_id)
-                if not p_alt_counts:
-                    p_alt_counts[first_c.k_alt].append(
-                        p_cnv_entries[0][0].raw_fragment.hap_id
-                    )
-                p_allele_parts: list[str] = []
-                for a_i, (k_val, h_list) in enumerate(
-                    sorted(p_alt_counts.items(), key=lambda x: (-len(x[1]), x[0])),
-                    start=1,
-                ):
-                    p_allele_parts.append(
-                        f"{a_i}:len={k_val * unit_bp},src={h_list[0]},n={len(h_list)},"
-                        f"unit={unit_str},k_ref={k_ref},k_alt={k_val}{mh_tag}"
-                    )
-                p_cnv_ev = SVEvent(
-                    chrom=graph.ref_chrom,
-                    pan_start=0,
-                    pan_end=0,
-                    event_id="",
-                    event_type="CNV",
-                    ref_start=c_ref_s,
-                    ref_end=c_ref_e,
-                    anchors=f"{cnv_r_lo - 1}..{cnv_r_hi}",
-                    alleles_str=";".join(p_allele_parts),
-                    n_carrier=n_car,
-                    n_called=n_cal,
-                    region_id=".",
-                    genotypes=p_cnv_gt,
-                    pieces=(),
-                )
-                pending_events.append(
-                    _PendingNormalEvent(
-                        locus_start=c_ref_s,
-                        locus_end=c_ref_e,
-                        event=p_cnv_ev,
-                    )
-                )
-
-        # (iii) INS event & InsertionSlotBlock when G(a, b) has >= 1 non-backbone representative
+        # (ii) INS event & InsertionSlotBlock when G(a, b) has >= 1 non-backbone representative
         if sol is not None and sol.non_backbone_reps:
             ins_ref_pos = graph.ref_step_ranges[rank_b][0]
 
@@ -7596,6 +10052,229 @@ def run_chromosome_pipeline(
                     guard_pair=pair,
                 )
             )
+
+    # 6d. Unified chromosome-wide canonical tandem CNV and DEL resolution
+    sorted_cov_cache: dict[int, list[int]] = {}
+
+    def _nearest_flanking_covered_ranks(
+        ca_item: _ContigAnalysis,
+        want_l: int,
+        want_r: int,
+    ) -> tuple[int, int] | None:
+        cov = ca_item.covered_ranks
+        if want_l in cov and want_r in cov:
+            return want_l, want_r
+        if isinstance(cov, CompactRankSet):
+            if not cov or cov._min_val > want_l or cov._max_val < want_r:
+                return None
+            mask = cov._mask
+            n_m = int(mask.shape[0])
+            cur_l = min(want_l, n_m - 1)
+            while cur_l >= 0 and not bool(mask[cur_l]):
+                cur_l -= 1
+            if cur_l < 0:
+                return None
+            cur_r = max(0, want_r)
+            while cur_r < n_m and not bool(mask[cur_r]):
+                cur_r += 1
+            if cur_r >= n_m:
+                return None
+            return cur_l, cur_r
+        s_cov = sorted_cov_cache.get(ca_item.contig_idx)
+        if s_cov is None:
+            s_cov = sorted(cov)
+            sorted_cov_cache[ca_item.contig_idx] = s_cov
+        if not s_cov or s_cov[0] > want_l or s_cov[-1] < want_r:
+            return None
+        idx_l = bisect.bisect_right(s_cov, want_l) - 1
+        idx_r = bisect.bisect_left(s_cov, want_r)
+        if idx_l < 0 or idx_r >= len(s_cov):
+            return None
+        return s_cov[idx_l], s_cov[idx_r]
+
+    for (cnv_r_lo, cnv_r_hi, target_u), locus in sorted(aggregated_cnv_loci.items()):
+        if not locus.has_threshold_obs:
+            continue
+        k_ref = locus.k_ref
+        unit_bp = locus.unit_bp
+        outer_a = cnv_r_lo - 1
+        outer_b = cnv_r_hi
+        c_ref_s = graph.ref_step_ranges[cnv_r_lo][0]
+        c_ref_e = graph.ref_step_ranges[cnv_r_hi - 1][1]
+        unit_nids_here = {nid for nid, _ in target_u}
+        cnv_key_here = (cnv_r_lo, cnv_r_hi, target_u)
+        cnv_calls: dict[str, list[str]] = collections.defaultdict(list)
+        for hap_id, ca_list in contigs_by_hap.items():
+            for ca in ca_list:
+                if cnv_key_here in contig_ambig_cnv_loci.get(
+                    ca.contig_idx, ()
+                ):
+                    cnv_calls[hap_id].append(".")
+                    continue
+                obs_ks = locus.contig_k_obs.get(ca.contig_idx)
+                if obs_ks:
+                    if len(obs_ks) == 1:
+                        cnv_calls[hap_id].append(str(next(iter(obs_ks))))
+                    else:
+                        cnv_calls[hap_id].append(".")
+                    continue
+                if (
+                    cnv_r_lo,
+                    cnv_r_hi,
+                    target_u,
+                    k_ref,
+                ) in contig_eq_cnv_spans.get(ca.contig_idx, ()):
+                    cnv_calls[hap_id].append(str(k_ref))
+                    continue
+
+                flanks = _nearest_flanking_covered_ranks(ca, outer_a, outer_b)
+                if (
+                    flanks is None
+                    or not _contig_covers_anchor_pair(ca, flanks[0], flanks[1])
+                    or any(
+                        max(cnv_r_lo, n_lo) <= min(cnv_r_hi - 1, n_hi)
+                        and not (n_lo <= flanks[0] and flanks[1] <= n_hi)
+                        for n_lo, n_hi in ca.normalized_inv_rank_spans
+                    )
+                ):
+                    cnv_calls[hap_id].append(".")
+                    continue
+
+                ov_conflict = any(
+                    cnv_r_lo < r_m < cnv_r_hi
+                    for r_m in contig_micro_ins_ranks.get(
+                        ca.contig_idx, ()
+                    )
+                )
+                if not ov_conflict:
+                    for sw_c in solved_windows_by_contig.get(
+                        ca.contig_idx, ()
+                    ):
+                        sw_r_lo = sw_c.anc_l + 1
+                        sw_r_hi = sw_c.anc_r
+                        if max(sw_r_lo, cnv_r_lo) < min(
+                            sw_r_hi, cnv_r_hi
+                        ) or (
+                            sw_r_lo == sw_r_hi
+                            and cnv_r_lo < sw_r_lo < cnv_r_hi
+                        ):
+                            if any(
+                                cnv_r_lo < r_ins < cnv_r_hi
+                                for r_ins in sw_c.internal_ins_ranks
+                            ) or not unit_nids_here.isdisjoint(
+                                sw_c.unmatched_ins_node_ids
+                            ):
+                                ov_conflict = True
+                                break
+                win_matched_set = matched_win_ranks_by_contig.get(
+                    ca.contig_idx, set()
+                )
+                if not ov_conflict and all(
+                    (r in ca.covered_ranks or r in win_matched_set)
+                    for r in range(cnv_r_lo, cnv_r_hi)
+                ):
+                    cnv_calls[hap_id].append(str(k_ref))
+                else:
+                    cnv_calls[hap_id].append(".")
+        cnv_gt = _resolve_haplotype_genotypes(
+            graph.all_haplotypes, ref_hap_id, str(k_ref), cnv_calls
+        )
+        mh_tag = ",multi_hit=1" if locus.has_multi_hit else ""
+        unit_str = ",".join(f"{nid}{o}" for nid, o in target_u)
+        alleles_str_cnv, n_car, n_cal = _build_cnv_alleles_str(
+            cnv_gt=cnv_gt,
+            k_ref=k_ref,
+            unit_bp=unit_bp,
+            unit_str=unit_str,
+            evidence_k_hap_pairs=locus.evidence_k_hap_pairs,
+            mh_tag=mh_tag,
+        )
+        cnv_ev = SVEvent(
+            chrom=graph.ref_chrom,
+            pan_start=0,
+            pan_end=0,
+            event_id="",
+            event_type="CNV",
+            ref_start=c_ref_s,
+            ref_end=c_ref_e,
+            anchors=f"{outer_a}..{outer_b}",
+            alleles_str=alleles_str_cnv,
+            n_carrier=n_car,
+            n_called=n_cal,
+            region_id=".",
+            genotypes=cnv_gt,
+            pieces=(),
+        )
+        pending_events.append(
+            _PendingNormalEvent(
+                locus_start=c_ref_s,
+                locus_end=c_ref_e,
+                event=cnv_ev,
+            )
+        )
+
+    # (6d-2) Unified chromosome-wide DEL event emission & genotyping
+    # (runs after all CNV contractions from both DAG and fallback backends have been
+    # recorded into `non_preserved_bp_by_contig`)
+    for (d_ref_s, d_ref_e), d_loc in sorted(aggregated_del_loci.items()):
+        d_len = d_ref_e - d_ref_s
+        want_da = max(0, d_loc.anc_lo)
+        want_db = min(n_ref - 1, d_loc.anc_hi)
+        del_calls: dict[str, list[str]] = collections.defaultdict(list)
+        for hap_id, ca_list in contigs_by_hap.items():
+            for ca in ca_list:
+                if ca.contig_idx in d_loc.carrier_contigs:
+                    del_calls[hap_id].append("1")
+                elif any(
+                    max(d_ref_s, as0) < min(d_ref_e, ae0)
+                    for as0, ae0 in ambig_del_spans_by_contig.get(
+                        ca.contig_idx, ()
+                    )
+                ) or any(
+                    max(d_ref_s, ns0) < min(d_ref_e, ne0)
+                    for ns0, ne0 in non_preserved_bp_by_contig.get(
+                        ca.contig_idx, ()
+                    )
+                ):
+                    del_calls[hap_id].append(".")
+                else:
+                    fl_d = _nearest_flanking_covered_ranks(ca, want_da, want_db)
+                    if fl_d is not None and _contig_covers_anchor_pair(
+                        ca, fl_d[0], fl_d[1]
+                    ):
+                        del_calls[hap_id].append("0")
+                    else:
+                        del_calls[hap_id].append(".")
+        del_gt, del_src_hap, n_car_d, n_cal_d = (
+            _resolve_binary_event_allele_stats(
+                del_calls,
+                d_loc.evidence_haps,
+            )
+        )
+        mh_tag_d = ",multi_hit=1" if d_loc.has_multi_hit else ""
+        del_ev = SVEvent(
+            chrom=graph.ref_chrom,
+            pan_start=0,
+            pan_end=0,
+            event_id="",
+            event_type="DEL",
+            ref_start=d_ref_s,
+            ref_end=d_ref_e,
+            anchors=f"{d_loc.anc_lo}..{d_loc.anc_hi}",
+            alleles_str=f"1:len={d_len},src={del_src_hap},n={n_car_d}{mh_tag_d}",
+            n_carrier=n_car_d,
+            n_called=n_cal_d,
+            region_id=".",
+            genotypes=del_gt,
+            pieces=(),
+        )
+        pending_events.append(
+            _PendingNormalEvent(
+                locus_start=d_ref_s,
+                locus_end=d_ref_e,
+                event=del_ev,
+            )
+        )
 
     # 7. Group co-located/overlapping normal events into shared `region_id`s and assign `event_id`s
     pending_events.sort(

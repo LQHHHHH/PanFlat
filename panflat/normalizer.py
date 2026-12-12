@@ -1697,31 +1697,44 @@ def fold_tandem_cycles(
 def canonical_rotation(
     tokens: Sequence[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:
-    """Return the lexicographically smallest cyclic rotation of `tokens` (§3.4.4)."""
+    """Return the lexicographically smallest cyclic rotation of `tokens` (§3.4.4) in O(n) time."""
     if not tokens:
         return ()
     tok_tuple = tuple((str(nid), str(orient)) for nid, orient in tokens)
     m = len(tok_tuple)
     if m == 1:
         return tok_tuple
-    min_tok = min(tok_tuple)
-    cand_indices = [r for r, t in enumerate(tok_tuple) if t == min_tok]
-    return min(tok_tuple[r:] + tok_tuple[:r] for r in cand_indices)
+    i, j, k = 0, 1, 0
+    while i < m and j < m and k < m:
+        ti = tok_tuple[(i + k) % m]
+        tj = tok_tuple[(j + k) % m]
+        if ti == tj:
+            k += 1
+        elif ti > tj:
+            i += k + 1
+            if i <= j:
+                i = j + 1
+            k = 0
+        else:
+            j += k + 1
+            if j <= i:
+                j = i + 1
+            k = 0
+    start = min(i, j)
+    return tok_tuple[start:] + tok_tuple[:start]
 
 
-def _extract_full_period(
+def _extract_primitive_period(
     steps: Sequence[Step],
 ) -> tuple[tuple[tuple[str, str], ...], int] | None:
     """
-    Run the §3.4.3 greedy minimal period detector on `steps` (not restricted to non-ref nodes).
+    Run O(n) KMP minimal-period decomposition on full `steps` without rejecting
+    1-copy composite units that contain internal sub-repeats (e.g. `AAB`).
 
     - Excludes partial steps (`is_partial == True`).
-    - If `steps` is `k >= 2` exact consecutive copies of minimal period `U`, returns
-      `(canonical_rotation(U), k)`.
-    - If `steps` has a tandem repeat starting at `i > 0` or leaving a trailing incomplete
-      remainder (`k * p < len(steps)`), returns `None` (mixed / aperiodic).
-    - If `steps` has no internal tandem repeat anywhere, returns `(canonical_rotation(tokens), 1)`
-      so a 1-copy side can be compared against a `k >= 2` copy side.
+    - If `p = n - pi[n - 1]` satisfies `p < n` and `n % p == 0`, returns
+      `(canonical_rotation(tokens[:p]), n // p)`.
+    - Otherwise returns `(canonical_rotation(tokens), 1)`.
     """
     n = len(steps)
     if n == 0:
@@ -1733,46 +1746,58 @@ def _extract_full_period(
 
     tokens = tuple(st.token for st in steps)
 
-    # Index positions of each token to avoid O(n^2) scans when tokens are distinct
+    # Compute KMP prefix function pi on directed tokens in O(n) time and space
+    pi = [0] * n
+    k = 0
+    for idx_t in range(1, n):
+        tok_i = tokens[idx_t]
+        while k > 0 and tok_i != tokens[k]:
+            k = pi[k - 1]
+        if tok_i == tokens[k]:
+            k += 1
+        pi[idx_t] = k
+
+    p_full = n - pi[n - 1]
+    if p_full < n and n % p_full == 0:
+        return canonical_rotation(tokens[:p_full]), n // p_full
+    return canonical_rotation(tokens), 1
+
+
+def _extract_full_period(
+    steps: Sequence[Step],
+) -> tuple[tuple[tuple[str, str], ...], int] | None:
+    """
+    Run the §3.4.3 full-span minimal period detector on `steps` (not restricted to non-ref nodes).
+
+    - Excludes partial steps (`is_partial == True`).
+    - Uses `_extract_primitive_period` for exact `k >= 2` periodic arrays.
+    - If `steps` has an internal tandem repeat that does not tile the entire span
+      (starts at `i >= 0` with an incomplete remainder or mixed sequence), returns `None`.
+    - If `steps` has no internal tandem repeat anywhere, returns `(canonical_rotation(tokens), 1)`
+      so a 1-copy side can be compared against a `k >= 2` copy side.
+    """
+    prim = _extract_primitive_period(steps)
+    if prim is None or prim[1] >= 2:
+        return prim
+
+    tokens = tuple(st.token for st in steps)
+    n = len(tokens)
+
+    # No full-span period: distinguish single-copy (no internal tandem repeat)
+    # from mixed / trailing-incomplete repeats starting at any i >= 0
     pos_by_tok: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
     for idx_t, tok in enumerate(tokens):
         pos_by_tok[tok].append(idx_t)
 
     if len(pos_by_tok) == n:
-        # All tokens are distinct -> no tandem repeat anywhere
-        return canonical_rotation(tokens), 1
+        return prim
 
-    # Check if a tandem repeat starts at i = 0
-    max_p = n // 2
-    found_p: int | None = None
-    first_occ = pos_by_tok[tokens[0]]
-    if len(first_occ) >= 2:
-        for next_pos in first_occ[1:]:
-            p = next_pos
-            if p > max_p:
-                break
-            if tokens[0:p] == tokens[p : 2 * p]:
-                found_p = p
-                break
-
-    if found_p is not None:
-        p = found_p
-        k = 2
-        while (k + 1) * p <= n and tokens[k * p : (k + 1) * p] == tokens[0:p]:
-            k += 1
-        if k * p == n:
-            return canonical_rotation(tokens[0:p]), k
-        return None
-
-    # Ensure there is no tandem repeat starting at i > 0 (only check tokens appearing >= 2 times)
     for occ_list in pos_by_tok.values():
         if len(occ_list) < 2:
             continue
         m_occ = len(occ_list)
         for a_idx in range(m_occ - 1):
             i = occ_list[a_idx]
-            if i == 0:
-                continue
             rem_max_p = (n - i) // 2
             if rem_max_p < 1:
                 break
@@ -1783,7 +1808,7 @@ def _extract_full_period(
                 if tokens[i : i + p] == tokens[i + p : i + 2 * p]:
                     return None
 
-    return canonical_rotation(tokens), 1
+    return prim
 
 
 def detect_canonical_cnv(
@@ -1812,10 +1837,10 @@ def detect_canonical_cnv(
         if int(r_cnt.max()) < 2 and int(a_cnt.max()) < 2:
             return None
 
-    ref_period = _extract_full_period(ref_steps)
+    ref_period = _extract_primitive_period(ref_steps)
     if ref_period is None:
         return None
-    alt_period = _extract_full_period(alt_steps)
+    alt_period = _extract_primitive_period(alt_steps)
     if alt_period is None:
         return None
 

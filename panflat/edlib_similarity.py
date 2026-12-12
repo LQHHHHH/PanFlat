@@ -2129,6 +2129,10 @@ def _has_distinct_edlib_indel_copy2(
     t_end: int,
     min_sv_len: int,
     min_aligned_core: int,
+    *,
+    disjoint_target: bool = False,
+    global_offset: int = 0,
+    seen_candidates: set[tuple[str, int, int]] | None = None,
 ) -> bool:
     """
     Unified bounded outer-arm & interior-arm Copy 2 finder and full-copy
@@ -2158,14 +2162,18 @@ def _has_distinct_edlib_indel_copy2(
     arm_k = _edlib_core_max_ed(arm_len)
     min_c2_span = max(min_aligned_core, q_span - (min_sv_len - 1) - 8)
     max_c2_span = q_span + (min_sv_len - 1) + 8
-    max_outside = t_start + (len_r - t_end)
-    min_distinct_t_al = max(min_aligned_core, q_span - 2 * (min_sv_len - 1))
-    if (
-        t_start < min_sv_len
-        and (len_r - t_end) < min_sv_len
-        and max_outside * 2 <= min_distinct_t_al
-    ):
-        return False
+    if disjoint_target:
+        if len_r < min_c2_span:
+            return False
+    else:
+        max_outside = t_start + (len_r - t_end)
+        min_distinct_t_al = max(min_aligned_core, q_span - 2 * (min_sv_len - 1))
+        if (
+            t_start < min_sv_len
+            and (len_r - t_end) < min_sv_len
+            and max_outside * 2 <= min_distinct_t_al
+        ):
+            return False
 
     q_core_u = q_core.upper()
     rc_q_core_u = rc_q_core.upper()
@@ -2912,7 +2920,7 @@ def _has_distinct_edlib_indel_copy2(
         c2_span = r_end - ls
         if not (min_c2_span <= c2_span <= max_c2_span):
             return
-        if not _edlib_rc_interval_distinct(
+        if not disjoint_target and not _edlib_rc_interval_distinct(
             t_start, t_end, ls, r_end, min_sv_len
         ):
             return
@@ -2921,6 +2929,13 @@ def _has_distinct_edlib_indel_copy2(
             cached = checked_nw[span_key]
             if cached is not None:
                 cands.append((cached[0], ls, r_end, cached[1]))
+            return
+        if seen_candidates is not None and (
+            q_str,
+            global_offset + ls,
+            global_offset + r_end,
+        ) in seen_candidates:
+            checked_nw[span_key] = None
             return
         if nw_used[0] >= nw_limit:
             return
@@ -2932,6 +2947,10 @@ def _has_distinct_edlib_indel_copy2(
         ).get("editDistance", -1)
         if not (0 <= ed_nw <= k_c2):
             checked_nw[span_key] = None
+            if seen_candidates is not None:
+                seen_candidates.add(
+                    (q_str, global_offset + ls, global_offset + r_end)
+                )
             return
         checked_nw[span_key] = (ed_nw, k_c2)
         cands.append((ed_nw, ls, r_end, k_c2))
@@ -2956,7 +2975,7 @@ def _has_distinct_edlib_indel_copy2(
         t_al = h_te - h_ts
         if q_al < max(min_aligned_core, q_span // 2) or t_al < min_aligned_core:
             return False
-        if not _edlib_rc_interval_distinct(
+        if not disjoint_target and not _edlib_rc_interval_distinct(
             t_start, t_end, h_ts, h_te, min_sv_len
         ):
             return False
@@ -3068,6 +3087,10 @@ def _has_distinct_edlib_indel_copy2(
                 continue
             if not _passes_ed100_prefilter(q_str, target_u[ls:r_end], ed_nw):
                 pf_rejected.append((tier_ed, ed_nw, ls, r_end))
+                if seen_candidates is not None:
+                    seen_candidates.add(
+                        (q_str, global_offset + ls, global_offset + r_end)
+                    )
                 continue
             dp_tested.append((tier_ed, ed_nw, ls, r_end))
             val_used += 1
@@ -3077,6 +3100,10 @@ def _has_distinct_edlib_indel_copy2(
             if cached_v is not None:
                 if cached_v:
                     return True
+                if seen_candidates is not None:
+                    seen_candidates.add(
+                        (q_str, global_offset + ls, global_offset + r_end)
+                    )
                 continue
             res_v = _validate_candidate_dp(
                 q_str, ls, r_end, k_c2, dp_cells_left, used_heavy_dp
@@ -3084,6 +3111,10 @@ def _has_distinct_edlib_indel_copy2(
             val_sub_cache[vck] = res_v
             if res_v:
                 return True
+            if seen_candidates is not None:
+                seen_candidates.add(
+                    (q_str, global_offset + ls, global_offset + r_end)
+                )
             if used_heavy_dp[0]:
                 dp_used += 1
         return False
@@ -3097,6 +3128,8 @@ def _has_distinct_edlib_indel_copy2(
         k_lim: int,
         max_cl: int = max_probe_clusters,
     ) -> list[tuple[int, int, int, int]]:
+        if disjoint_target:
+            return _probe_slice_bounds(probe, 0, len_r, k_lim, max_cl)
         collected: list[list[tuple[int, int, int, int]]] = []
         r_cut = min(t_end, t_start + p_qs + k_lim + 1 + t_excess)
         r_hits = _probe_slice_bounds(probe, r_cut, len_r, k_lim, max_cl)
@@ -3135,6 +3168,8 @@ def _has_distinct_edlib_indel_copy2(
         k_lim: int,
         max_cl: int = max_probe_clusters,
     ) -> list[tuple[int, int, int, int]]:
+        if disjoint_target:
+            return _probe_slice_bounds(probe, 0, len_r, k_lim, max_cl)
         p_len = len(probe)
         collected: list[list[tuple[int, int, int, int]]] = []
         hits = _probe_slice_bounds(probe, 0, len_r, k_lim, max_cl)
@@ -3355,7 +3390,7 @@ def _has_distinct_edlib_indel_copy2(
                     + (q_right + (min_sv_len - 1) if q_right > 0 else 0)
                     + 8,
                 )
-                if w_s <= t_start and w_e >= t_end:
+                if not disjoint_target and w_s <= t_start and w_e >= t_end:
                     if c_smin >= t_end:
                         w_s = max(w_s, t_start + min_shift)
                     elif c_emax <= t_start:
@@ -3700,6 +3735,10 @@ def _has_distinct_edlib_del_split_copy(
     trimmed_right: bool = False,
     trimmed_left: bool = False,
     bleed_k_pad: int = 0,
+    *,
+    disjoint_target: bool = False,
+    global_offset: int = 0,
+    seen_chains: set[tuple[bool, int, int]] | None = None,
 ) -> bool:
     """
     Stage 6D internal-indel multi-arm Criterion 1 check (`C1-r4 NEW Bug 3`,
@@ -3918,10 +3957,34 @@ def _has_distinct_edlib_del_split_copy(
         chain_gaps: Sequence[int],
         is_rc: bool,
     ) -> bool:
+        chain_key: tuple[bool, int, int] | None = None
+        if seen_chains is not None:
+            chain_key = (
+                is_rc,
+                global_offset + chain_bounds[0][0],
+                global_offset + chain_bounds[-1][3],
+            )
+            if chain_key in seen_chains:
+                return False
+        res_ch = _validate_chain_core(chain_seqs, chain_bounds, chain_gaps, is_rc)
+        if not res_ch and chain_key is not None and seen_chains is not None:
+            seen_chains.add(chain_key)
+        return res_ch
+
+    def _validate_chain_core(
+        chain_seqs: Sequence[str],
+        chain_bounds: Sequence[tuple[int, int, int, int]],
+        chain_gaps: Sequence[int],
+        is_rc: bool,
+    ) -> bool:
         # Bypass raw distinctness when is_rc=True so < min_sv_len shifted
         # same-locus palindrome ties reach trimmed tie evaluation (R1-r5 F1).
-        if not is_rc and not _edlib_rc_interval_distinct(
-            t_start, t_end, chain_bounds[0][0], chain_bounds[-1][3], min_sv_len
+        if (
+            not disjoint_target
+            and not is_rc
+            and not _edlib_rc_interval_distinct(
+                t_start, t_end, chain_bounds[0][0], chain_bounds[-1][3], min_sv_len
+            )
         ):
             return False
 
@@ -4118,6 +4181,8 @@ def _has_distinct_edlib_del_split_copy(
 
         rc_c_s = trimmed[0][2]
         rc_c_e = trimmed[-1][3]
+        if disjoint_target:
+            return True
         is_distinct = _edlib_rc_interval_distinct(
             t_start, t_end, rc_c_s, rc_c_e, min_sv_len
         )
@@ -4568,14 +4633,19 @@ def _has_distinct_edlib_del_split_copy(
                 + anc_k
                 + 8
             )
-            margin = (min_sv_len - 1) if is_rc else 0
-            far_left = [cl for cl in clusters if cl[3] <= t_start - margin]
-            far_right = [cl for cl in clusters if cl[0] >= t_end + margin]
-            near_c1 = [
-                cl
-                for cl in clusters
-                if cl[3] > t_start - margin and cl[0] < t_end + margin
-            ]
+            if disjoint_target:
+                far_left = []
+                near_c1 = []
+                far_right = clusters
+            else:
+                margin = (min_sv_len - 1) if is_rc else 0
+                far_left = [cl for cl in clusters if cl[3] <= t_start - margin]
+                far_right = [cl for cl in clusters if cl[0] >= t_end + margin]
+                near_c1 = [
+                    cl
+                    for cl in clusters
+                    if cl[3] > t_start - margin and cl[0] < t_end + margin
+                ]
             kept: list[tuple[int, int, int, int]] = []
             chunk_size = 8
             for part in (far_left, near_c1, far_right):
@@ -4669,11 +4739,48 @@ def _has_distinct_edlib_del_split_copy(
     # so repeated-arm queries (e.g. U1+D1+U1) cannot self-mask mutated Copy 2s.
     f0_seq, f0_ts, f0_te, f0_k = fwd_segs[0]
     fl_seq, fl_ts, fl_te, fl_k = fwd_segs[-1]
-    shift_f0 = f0_k + 1 + max(0, (f0_te - f0_ts) - len(f0_seq))
-    shift_fl = fl_k + 1 + max(0, (fl_te - fl_ts) - len(fl_seq))
     fwd_can_subsplit = len(fwd_segs) < max_segs
     f0_low = _is_low_complexity_seg(f0_seq)
     fl_low = _is_low_complexity_seg(fl_seq)
+
+    if disjoint_target:
+        fwd_order = (True, False) if (fl_low and not f0_low) else (False, True)
+        for first_idx, from_left in enumerate(fwd_order):
+            found_d, cl_d = _probe_anchor_slice(
+                fwd_segs, fwd_gaps, from_left, 0, len_r, False
+            )
+            if found_d:
+                return True
+            if first_idx == 0 and not cl_d:
+                anc_s, _, _, anc_k = fwd_segs[0] if from_left else fwd_segs[-1]
+                if len(anc_s) >= min_aligned_core and (
+                    not fwd_can_subsplit
+                    or not _seg_exists_in_slice(anc_s, anc_k, 0, len_r, True)
+                ):
+                    break
+        rc_can_subsplit = len(rc_segs) < max_segs
+        for from_left in (True, False):
+            found_rc, rc_clusters = _probe_anchor_slice(
+                rc_segs, rc_gaps, from_left, 0, len_r, True
+            )
+            if found_rc:
+                return True
+            if (
+                from_left
+                and not rc_clusters
+                and len(rc_segs[0][0]) >= min_aligned_core
+                and (
+                    not rc_can_subsplit
+                    or not _seg_exists_in_slice(
+                        rc_segs[0][0], rc_segs[0][3], 0, len_r, True
+                    )
+                )
+            ):
+                break
+        return False
+
+    shift_f0 = f0_k + 1 + max(0, (f0_te - f0_ts) - len(f0_seq))
+    shift_fl = fl_k + 1 + max(0, (fl_te - fl_ts) - len(fl_seq))
 
     def _probe_fwd_with_ov_fallback(
         from_left: bool,
@@ -4910,6 +5017,10 @@ def _check_edlib_criterion1_unique(
     raw_locations: Sequence[tuple[int, int]],
     span_extended: bool,
     span_trimmed: bool,
+    *,
+    global_offset: int = 0,
+    seen_6d_chains: set[tuple[bool, int, int]] | None = None,
+    seen_6e_candidates: set[tuple[str, int, int]] | None = None,
 ) -> bool:
     """
     Stage 6 Unified Criterion 1 for the `<= 1 kb` `edlib` branch.
@@ -5101,6 +5212,8 @@ def _check_edlib_criterion1_unique(
         trimmed_right=trimmed_right,
         trimmed_left=trimmed_left,
         bleed_k_pad=bleed_k_pad,
+        global_offset=global_offset,
+        seen_chains=seen_6d_chains,
     ):
         return False
 
@@ -5113,6 +5226,8 @@ def _check_edlib_criterion1_unique(
         t_end=t_end,
         min_sv_len=min_sv_len,
         min_aligned_core=min_aligned_core,
+        global_offset=global_offset,
+        seen_candidates=seen_6e_candidates,
     ):
         return False
 

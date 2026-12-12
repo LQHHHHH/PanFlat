@@ -5,17 +5,23 @@ from __future__ import annotations
 import bisect
 import collections
 import functools
+import math
 import re
 from typing import Any, Literal, Mapping, Sequence
 
+import edlib
 import mappy
 import numpy as np
 
 from panflat.edlib_similarity import (
     EDLIB_MAX_LEN,
+    _EDLIB_MIN_ALIGNED_CORE,
+    _check_edlib_criterion1_unique,
     _coalesce_ops,
+    _edlib_core_max_ed,
     _evaluate_edlib_similarity_branch,
     _has_distinct_edlib_del_split_copy,
+    _has_distinct_edlib_indel_copy2,
     parse_edlib_cigar_to_ops,
 )
 from panflat.gfa_io import revcomp
@@ -40,9 +46,11 @@ __all__ = [
     "_check_similarity_merge_with_span",
     "_evaluate_mappy_hits_on_blocks",
     "_has_distinct_edlib_del_split_copy",
+    "_make_short_mappy_aligner",
     "_repeat_mask_intervals_cached",
     "check_similarity_merge",
     "complement_intervals",
+    "covered_ref_intervals_from_branch",
     "merge_contiguous_provenance",
     "merge_intervals",
     "parse_cs_to_query_ops",
@@ -1363,6 +1371,383 @@ def subtract_reference_intervals_mappy(
     return masked_intervals, unmasked_intervals, reference_like_bp
 
 
+def _make_short_mappy_aligner(seq_r: str) -> Any:
+    """Construct sensitive short-seed mappy aligner (`k=11, w=3`) for long targets."""
+    return mappy.Aligner(
+        seq=seq_r,
+        k=11,
+        w=3,
+        min_cnt=2,
+        min_chain_score=15,
+        best_n=10,
+    )
+
+
+def _has_competing_short_hit(
+    s: str,
+    r: str,
+    cand_ts: int,
+    cand_te: int,
+    best_mlen: int,
+    min_sv_len: int,
+    short_aligner: Any | None = None,
+    raw_hits: Sequence[Any] | None = None,
+) -> bool:
+    """
+    Return True iff short query `s` (`len(s) <= EDLIB_MAX_LEN < len(r)`) has any
+    competing exact or near-match secondary or reverse-complement hit outside `[cand_ts, cand_te)`.
+    """
+    first_ex = r.find(s)
+    if (first_ex != -1 and r.find(s, first_ex + 1) != -1) or (revcomp(s) in r):
+        return True
+
+    if raw_hits is None:
+        sa = (
+            short_aligner()
+            if callable(short_aligner)
+            else (
+                short_aligner
+                if short_aligner is not None
+                else _make_short_mappy_aligner(r)
+            )
+        )
+        raw_hits = [h for h in sa.map(s, cs=True) if getattr(h, "cs", None)]
+
+    min_aligned_core = min(_EDLIB_MIN_ALIGNED_CORE, len(s))
+    comp_floor = max(
+        min_aligned_core,
+        min(
+            int(0.6 * best_mlen),
+            max(min_aligned_core, best_mlen - max(0, min_sv_len - 1)),
+        ),
+    )
+    cand_span = max(1, cand_te - cand_ts)
+    for h in raw_hits:
+        h_mlen = int(h.mlen)
+        if int(h.strand) == -1:
+            if h_mlen >= comp_floor:
+                return True
+        elif int(h.strand) == 1:
+            h_ts = int(h.r_st)
+            h_te = int(h.r_en)
+            ov = max(0, min(cand_te, h_te) - max(cand_ts, h_ts))
+            min_span = min(cand_span, max(1, h_te - h_ts))
+            is_distinct = (
+                (max(cand_ts, h_ts) >= min(cand_te, h_te))
+                or (ov < 0.5 * min_span)
+                or (abs(h_ts - cand_ts) >= min_sv_len)
+            )
+            if is_distinct and h_mlen >= comp_floor:
+                return True
+    return False
+
+
+_EDLIB_SCAN_CHUNK: int = 65_536
+
+
+def _find_short_query_edlib_candidate(
+    s: str,
+    r: str,
+    min_sv_len: int,
+    cluster_id: float,
+) -> tuple[int, int] | None:
+    """
+    Locate the best forward-strand alignment locus `(cand_ts, cand_te)` for a
+    short query `len(s) <= EDLIB_MAX_LEN` in an arbitrarily long target `r`
+    via overlapping `edlib` HW chunk scans within the exact Stage 0 zero-FN
+    edit-distance bound. Used when exact `str.find` and short-kmer `mappy`
+    seeds both miss a valid match (e.g. a 40 bp query with a single mismatch).
+    """
+    len_s = len(s)
+    len_r = len(r)
+    if len_s <= 0 or len_r <= 0:
+        return None
+
+    max_x_bound = int(math.floor(max(0.0, 1.0 - cluster_id) * len_s + 1e-9))
+    max_possible_fwd_ed = max_x_bound + 2 * max(0, min_sv_len - 1)
+
+    overlap = max(256, int(1.3 * len_s) + 2 * max(0, min_sv_len) + 128)
+    chunk_size = max(_EDLIB_SCAN_CHUNK, overlap * 2)
+    step = chunk_size - overlap
+
+    best_ed: int | None = None
+    best_ts = 0
+    best_te = 0
+    c_s = 0
+    while c_s < len_r:
+        c_e = min(len_r, c_s + chunk_size)
+        cur_k = (
+            max_possible_fwd_ed
+            if best_ed is None
+            else min(max_possible_fwd_ed, best_ed)
+        )
+        res = edlib.align(
+            s,
+            r[c_s:c_e],
+            mode="HW",
+            task="locations",
+            k=cur_k,
+        )
+        ed = int(res.get("editDistance", -1))
+        if 0 <= ed <= cur_k:
+            for loc_s, loc_e_incl in res.get("locations") or ():
+                if loc_s is None or loc_e_incl is None:
+                    continue
+                ts = c_s + int(loc_s)
+                te = c_s + int(loc_e_incl) + 1
+                if 0 <= ts < te <= len_r and (
+                    best_ed is None
+                    or ed < best_ed
+                    or (ed == best_ed and (ts, te) < (best_ts, best_te))
+                ):
+                    best_ed = ed
+                    best_ts = ts
+                    best_te = te
+        if c_e >= len_r:
+            break
+        c_s += step
+
+    if best_ed is None:
+        return None
+    return best_ts, best_te
+
+
+def _check_edlib_criterion1_unique_chunked(
+    s: str,
+    r: str,
+    min_sv_len: int,
+    min_aligned_core: int,
+    ops: Sequence[tuple[str, int]],
+    q_start: int,
+    q_end: int,
+    t_start: int,
+    t_end: int,
+    m_total: int,
+    core_ed: int,
+    raw_fwd_ed: int,
+    span_trimmed: bool,
+) -> bool:
+    """
+    Evaluate Criterion 1 uniqueness when `len(s) <= EDLIB_MAX_LEN` and
+    `len(r) > _EDLIB_SCAN_CHUNK` without a length-cutoff discontinuity:
+    runs full `_check_edlib_criterion1_unique` on the local window around
+    `[t_start, t_end)`, plus overlapping chunked `edlib` HW distance scans on
+    any strictly disjoint prefix/suffix target regions beyond `loc_pad`.
+    """
+    len_s = len(s)
+    len_r = len(r)
+    q_span = q_end - q_start
+    t_span = t_end - t_start
+    overlap = max(
+        256,
+        int(1.3 * max(len_s, t_span)) + 2 * max(0, min_sv_len) + 128,
+    )
+    loc_pad = max(4096, overlap + max(0, min_sv_len) + 128)
+    loc_s = max(0, t_start - loc_pad)
+    loc_e = min(len_r, t_end + loc_pad)
+
+    seen_6d_chains: set[tuple[bool, int, int]] = set()
+    seen_6e_candidates: set[tuple[str, int, int]] = set()
+
+    if not _check_edlib_criterion1_unique(
+        s=s,
+        r=r[loc_s:loc_e],
+        min_sv_len=min_sv_len,
+        min_aligned_core=min_aligned_core,
+        ops=ops,
+        q_start=q_start,
+        q_end=q_end,
+        t_start=t_start - loc_s,
+        t_end=t_end - loc_s,
+        m_total=m_total,
+        core_ed=core_ed,
+        raw_fwd_ed=raw_fwd_ed,
+        raw_locations=[(t_start - loc_s, t_end - loc_s - 1)],
+        span_extended=False,
+        span_trimmed=span_trimmed,
+        global_offset=loc_s,
+        seen_6d_chains=seen_6d_chains,
+        seen_6e_candidates=seen_6e_candidates,
+    ):
+        return False
+
+    q_core = s[q_start:q_end]
+    rc_q_core = revcomp(q_core)
+    t_core = r[t_start:t_end]
+    q_k = _edlib_core_max_ed(q_span)
+    t_k = _edlib_core_max_ed(t_span)
+
+    probe_k_map: dict[str, int] = {}
+    for probe, k_lim in (
+        (t_core, t_k),
+        (q_core, q_k),
+        (rc_q_core, q_k),
+        (revcomp(t_core), t_k),
+    ):
+        if probe and k_lim >= 0:
+            prev_k = probe_k_map.get(probe, -1)
+            if k_lim > prev_k:
+                probe_k_map[probe] = k_lim
+    if not probe_k_map:
+        return True
+    probes = [(probe, len(probe), k_lim) for probe, k_lim in probe_k_map.items()]
+
+    regions: list[tuple[int, int]] = []
+    if loc_s > 0:
+        # Strictly left of [t_start, t_end) since loc_s + overlap <= t_start - min_sv_len - 128
+        regions.append((0, loc_s + overlap))
+    if loc_e < len_r:
+        # Strictly right of [t_start, t_end) since loc_e - overlap >= t_end + min_sv_len + 128
+        regions.append((loc_e - overlap, len_r))
+
+    chunk_size = max(_EDLIB_SCAN_CHUNK, overlap * 2)
+    step = chunk_size - overlap
+    for reg_s, reg_e in regions:
+        c_s = reg_s
+        while c_s < reg_e:
+            c_e = min(reg_e, c_s + chunk_size)
+            chunk = r[c_s:c_e]
+            chunk_len = c_e - c_s
+            for probe, p_len, p_k in probes:
+                if chunk_len < max(1, p_len - p_k):
+                    continue
+                ed = int(
+                    edlib.align(
+                        probe,
+                        chunk,
+                        mode="HW",
+                        task="distance",
+                        k=p_k,
+                    ).get("editDistance", -1)
+                )
+                if 0 <= ed <= p_k:
+                    return False
+            if _has_distinct_edlib_del_split_copy(
+                q_core=q_core,
+                target=chunk,
+                ops=ops,
+                t_start=t_start,
+                t_end=t_end,
+                min_sv_len=min_sv_len,
+                min_aligned_core=min_aligned_core,
+                rc_q_core=rc_q_core,
+                disjoint_target=True,
+                global_offset=c_s,
+                seen_chains=seen_6d_chains,
+            ):
+                return False
+            if _has_distinct_edlib_indel_copy2(
+                q_core=q_core,
+                rc_q_core=rc_q_core,
+                target=chunk,
+                t_start=0,
+                t_end=0,
+                min_sv_len=min_sv_len,
+                min_aligned_core=min_aligned_core,
+                disjoint_target=True,
+                global_offset=c_s,
+                seen_candidates=seen_6e_candidates,
+            ):
+                return False
+            if c_e >= reg_e:
+                break
+            c_s += step
+
+    return True
+
+
+def _evaluate_short_query_long_target(
+    s: str,
+    r: str,
+    min_sv_len: int,
+    cluster_id: float,
+    short_aligner: Any | None = None,
+) -> tuple[bool, list[tuple[str, int]], int, int, int, int, int]:
+    """
+    Fallback when `len(s) <= EDLIB_MAX_LEN < len(r)` and `asm20` returns 0 hits:
+    use exact multi-copy/RC ambiguity rejection + short-seed `mappy` (`k=11, w=3`)
+    / bounded `edlib` locus localization + bounded local `edlib` similarity
+    verification (§3.6.3).
+    """
+    len_s = len(s)
+    len_r = len(r)
+    p1 = r.find(s)
+    if p1 != -1 and r.find(s, p1 + 1) != -1:
+        return False, [], 0, 0, 0, 0, 0
+    if revcomp(s) in r:
+        return False, [], 0, 0, 0, 0, 0
+
+    sa = (
+        short_aligner()
+        if callable(short_aligner)
+        else (short_aligner if short_aligner is not None else _make_short_mappy_aligner(r))
+    )
+    raw_hits = [h for h in sa.map(s, cs=True) if getattr(h, "cs", None)]
+    fwd_hits = [h for h in raw_hits if int(h.strand) == 1]
+    rev_hits = [h for h in raw_hits if int(h.strand) == -1]
+
+    min_aligned_core = min(_EDLIB_MIN_ALIGNED_CORE, len_s)
+    if not fwd_hits:
+        if any(int(h.mlen) >= min_aligned_core for h in rev_hits):
+            return False, [], 0, 0, 0, 0, 0
+        if p1 != -1:
+            cand_ts, cand_te = p1, p1 + len_s
+        else:
+            cand_span = _find_short_query_edlib_candidate(
+                s=s,
+                r=r,
+                min_sv_len=min_sv_len,
+                cluster_id=cluster_id,
+            )
+            if cand_span is None:
+                return False, [], 0, 0, 0, 0, 0
+            cand_ts, cand_te = cand_span
+    else:
+        best_fwd = max(
+            fwd_hits,
+            key=lambda h: (int(h.mlen), -(int(h.r_en) - int(h.r_st))),
+        )
+        best_mlen = int(best_fwd.mlen)
+        cand_ts = int(best_fwd.r_st)
+        cand_te = int(best_fwd.r_en)
+        if _has_competing_short_hit(
+            s=s,
+            r=r,
+            cand_ts=cand_ts,
+            cand_te=cand_te,
+            best_mlen=best_mlen,
+            min_sv_len=min_sv_len,
+            short_aligner=sa,
+            raw_hits=raw_hits,
+        ):
+            return False, [], 0, 0, 0, 0, 0
+        if p1 != -1 and not (cand_ts <= p1 < cand_te):
+            return False, [], 0, 0, 0, 0, 0
+
+    pad = min_sv_len + 64
+    win_s = max(0, cand_ts - pad)
+    win_e = min(len_r, cand_te + pad)
+    ok_w, ops, q_start, q_end, t_s_loc, t_e_loc, del_bp_internal = (
+        _evaluate_edlib_similarity_branch(
+            s=s,
+            r=r[win_s:win_e],
+            min_sv_len=min_sv_len,
+            cluster_id=cluster_id,
+        )
+    )
+    if not ok_w:
+        return False, [], 0, 0, 0, 0, 0
+    return (
+        True,
+        ops,
+        q_start,
+        q_end,
+        win_s + t_s_loc,
+        win_s + t_e_loc,
+        del_bp_internal,
+    )
+
+
 def _check_similarity_merge_with_span(
     seq_s: str,
     seq_r: str,
@@ -1370,6 +1755,8 @@ def _check_similarity_merge_with_span(
     cluster_id: float = 0.95,
     cluster_win_id: float = 0.70,
     aligner: Any | None = None,
+    cluster_cov: float | None = None,
+    short_aligner: Any | None = None,
 ) -> tuple[bool, int, int, int]:
     """
     Evaluate the 4-criterion similarity clustering check (§3.6.3) and return
@@ -1408,54 +1795,150 @@ def _check_similarity_merge_with_span(
         if aligner is None:
             aligner = mappy.Aligner(seq=r, preset="asm20")
         hits = list(aligner.map(s, cs=True))
-        # Criterion 1: must have a single forward-strand alignment
-        if len(hits) != 1:
-            return False, 0, 0, 0
-        hit = hits[0]
-        if (
-            hit.strand != 1
-            or not getattr(hit, "is_primary", True)
-            or not getattr(hit, "cs", None)
-        ):
-            return False, 0, 0, 0
-        t_start = int(hit.r_st)
-        t_end = int(hit.r_en)
-        q_start = int(hit.q_st)
-        q_end = int(hit.q_en)
-        ops = parse_cs_to_query_ops(hit.cs, strand=1)
-
-        # Criterion 1d: Reject split-alignment internal SV-scale deletions ('D')
-        del_bp_internal = 0
-        for op, length in ops:
-            if op == "D":
-                if length >= min_sv_len:
+        if len(hits) == 0:
+            if len_s <= EDLIB_MAX_LEN < len_r:
+                ok_sq, ops, q_start, q_end, t_start, t_end, del_bp_internal = (
+                    _evaluate_short_query_long_target(
+                        s=s,
+                        r=r,
+                        min_sv_len=min_sv_len,
+                        cluster_id=cluster_id,
+                        short_aligner=short_aligner,
+                    )
+                )
+                if not ok_sq:
                     return False, 0, 0, 0
-                del_bp_internal += length
-        if del_bp_internal >= min_sv_len:
-            return False, 0, 0, 0
+            else:
+                return False, 0, 0, 0
+        else:
+            # Criterion 1: must have a single forward-strand alignment
+            if len(hits) != 1:
+                return False, 0, 0, 0
+            hit = hits[0]
+            if (
+                hit.strand != 1
+                or not getattr(hit, "is_primary", True)
+                or not getattr(hit, "cs", None)
+            ):
+                return False, 0, 0, 0
+            t_start = int(hit.r_st)
+            t_end = int(hit.r_en)
+            q_start = int(hit.q_st)
+            q_end = int(hit.q_en)
+            ops = parse_cs_to_query_ops(hit.cs, strand=1)
 
-        # Criterion 2: Gap-compressed identity ID_gc >= cluster_id
-        m_total = sum(length for op, length in ops if op == "M")
-        x_total = sum(length for op, length in ops if op == "X")
-        gap_open_i = sum(1 for op, _ in ops if op == "I")
-        gap_open_d = sum(1 for op, _ in ops if op == "D")
-        denom_gc = m_total + x_total + gap_open_i + gap_open_d
-        if denom_gc <= 0:
-            return False, 0, 0, 0
-        id_gc = m_total / denom_gc
-        if id_gc + 1e-12 < cluster_id:
-            return False, 0, 0, 0
+            # Criterion 1d: Reject split-alignment internal SV-scale deletions ('D')
+            del_bp_internal = 0
+            for op, length in ops:
+                if op == "D":
+                    if length >= min_sv_len:
+                        return False, 0, 0, 0
+                    del_bp_internal += length
+            if del_bp_internal >= min_sv_len:
+                return False, 0, 0, 0
 
-        # Criterion 3: unaligned_ends(S) + internal_ins_bp(S) < min_sv_len
-        unaligned_ends_s = q_start + (len_s - q_end)
-        ins_bp_s = sum(length for op, length in ops if op == "I")
-        if unaligned_ends_s + ins_bp_s >= min_sv_len:
+            # Criterion 2: Gap-compressed identity ID_gc >= cluster_id
+            m_total = sum(length for op, length in ops if op == "M")
+            x_total = sum(length for op, length in ops if op == "X")
+            gap_open_i = sum(1 for op, _ in ops if op == "I")
+            gap_open_d = sum(1 for op, _ in ops if op == "D")
+            denom_gc = m_total + x_total + gap_open_i + gap_open_d
+            if denom_gc <= 0:
+                return False, 0, 0, 0
+            id_gc = m_total / denom_gc
+            if id_gc + 1e-12 < cluster_id:
+                return False, 0, 0, 0
+
+            # Criterion 3: unaligned_ends(S) + internal_ins_bp(S) < min_sv_len
+            unaligned_ends_s = q_start + (len_s - q_end)
+            ins_bp_s = sum(length for op, length in ops if op == "I")
+            if unaligned_ends_s + ins_bp_s >= min_sv_len:
+                return False, 0, 0, 0
+
+    if cluster_cov is not None:
+        m_plus_x = sum(length for op, length in ops if op in ("M", "X"))
+        if (m_plus_x / len_s) + 1e-12 < cluster_cov:
             return False, 0, 0, 0
 
     # Criterion 4: Local sliding window protection along S
+    if not _passes_local_window_id(
+        ops=ops,
+        len_s=len_s,
+        q_start=q_start,
+        q_end=q_end,
+        min_sv_len=min_sv_len,
+        cluster_win_id=cluster_win_id,
+    ):
+        return False, 0, 0, 0
+
+    if len_s <= EDLIB_MAX_LEN < len_r:
+        m_tot_c1 = sum(length for op, length in ops if op == "M")
+        if _has_competing_short_hit(
+            s=s,
+            r=r,
+            cand_ts=t_start,
+            cand_te=t_end,
+            best_mlen=m_tot_c1,
+            min_sv_len=min_sv_len,
+            short_aligner=short_aligner,
+        ):
+            return False, 0, 0, 0
+        core_ed = sum(length for op, length in ops if op in ("X", "I", "D"))
+        raw_fwd_ed = core_ed + q_start + (len_s - q_end)
+        span_trimmed = q_start > 0 or q_end < len_s
+        min_aligned_core = min(_EDLIB_MIN_ALIGNED_CORE, len_s)
+        if len_r <= _EDLIB_SCAN_CHUNK:
+            ok_c1 = _check_edlib_criterion1_unique(
+                s=s,
+                r=r,
+                min_sv_len=min_sv_len,
+                min_aligned_core=min_aligned_core,
+                ops=ops,
+                q_start=q_start,
+                q_end=q_end,
+                t_start=t_start,
+                t_end=t_end,
+                m_total=m_tot_c1,
+                core_ed=core_ed,
+                raw_fwd_ed=raw_fwd_ed,
+                raw_locations=[(t_start, t_end - 1)],
+                span_extended=False,
+                span_trimmed=span_trimmed,
+            )
+        else:
+            ok_c1 = _check_edlib_criterion1_unique_chunked(
+                s=s,
+                r=r,
+                min_sv_len=min_sv_len,
+                min_aligned_core=min_aligned_core,
+                ops=ops,
+                q_start=q_start,
+                q_end=q_end,
+                t_start=t_start,
+                t_end=t_end,
+                m_total=m_tot_c1,
+                core_ed=core_ed,
+                raw_fwd_ed=raw_fwd_ed,
+                span_trimmed=span_trimmed,
+            )
+        if not ok_c1:
+            return False, 0, 0, 0
+
+    return True, t_start, t_end, del_bp_internal
+
+
+def _passes_local_window_id(
+    ops: Sequence[tuple[str, int]],
+    len_s: int,
+    q_start: int,
+    q_end: int,
+    min_sv_len: int,
+    cluster_win_id: float,
+) -> bool:
+    """Criterion 4: Local sliding window identity check along query coordinates (§3.6.3)."""
     win_len = min(len_s, min_sv_len)
     if win_len <= 0:
-        return False, 0, 0, 0
+        return False
 
     match_arr = np.zeros(len_s, dtype=np.int32)
     mis_arr = np.zeros(len_s, dtype=np.int32)
@@ -1537,10 +2020,601 @@ def _check_similarity_merge_with_span(
         np.maximum(1, win_m + win_x + win_d_open),
     )
 
-    if np.any(win_m + 1e-12 < cluster_win_id * win_aligned_cols):
-        return False, 0, 0, 0
+    return not bool(np.any(win_m + 1e-12 < cluster_win_id * win_aligned_cols))
 
-    return True, t_start, t_end, del_bp_internal
+
+def _extract_high_id_target_intervals_from_ops(
+    ops: Sequence[tuple[str, int]],
+    q_st: int,
+    r_st: int,
+    min_match_floor: int,
+    min_sv_len: int,
+    cluster_id: float,
+    cluster_win_id: float,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """
+    Extract forward target intervals (and their aligned query intervals) covered at
+    high identity from `ops` starting at `(q_st, r_st)`. Splits at any SV-scale gap
+    (`I` or `D` >= `min_sv_len`) and validates each contiguous sub-segment via Criteria
+    2 & 4, falling back to 50 bp target-block filtering when a segment chains a
+    conserved flank with a divergent replacement.
+    """
+    segments: list[tuple[int, int, int, int, list[tuple[str, int]]]] = []
+    cur_q_s = q_st
+    cur_r_s = r_st
+    cur_q = q_st
+    cur_r = r_st
+    cur_ops: list[tuple[str, int]] = []
+    for op, length in ops:
+        if length <= 0:
+            continue
+        if op in ("I", "D") and length >= min_sv_len:
+            while cur_ops and cur_ops[-1][0] in ("I", "D"):
+                t_op, t_len = cur_ops.pop()
+                if t_op == "I":
+                    cur_q -= t_len
+                else:
+                    cur_r -= t_len
+            if cur_ops and cur_r > cur_r_s and cur_q > cur_q_s:
+                segments.append((cur_q_s, cur_q, cur_r_s, cur_r, cur_ops))
+            if op == "I":
+                cur_q += length
+            else:
+                cur_r += length
+            cur_q_s = cur_q
+            cur_r_s = cur_r
+            cur_ops = []
+        elif not cur_ops and op in ("I", "D"):
+            if op == "I":
+                cur_q += length
+            else:
+                cur_r += length
+            cur_q_s = cur_q
+            cur_r_s = cur_r
+        else:
+            cur_ops.append((op, length))
+            if op in ("M", "X", "I"):
+                cur_q += length
+            if op in ("M", "X", "D"):
+                cur_r += length
+
+    while cur_ops and cur_ops[-1][0] in ("I", "D"):
+        t_op, t_len = cur_ops.pop()
+        if t_op == "I":
+            cur_q -= t_len
+        else:
+            cur_r -= t_len
+    if cur_ops and cur_r > cur_r_s and cur_q > cur_q_s:
+        segments.append((cur_q_s, cur_q, cur_r_s, cur_r, cur_ops))
+
+    covered_t: list[tuple[int, int]] = []
+    covered_q: list[tuple[int, int]] = []
+    for seg_qs, seg_qe, seg_rs, seg_re, seg_ops in segments:
+        m_tot = 0
+        x_tot = 0
+        gap_i = 0
+        gap_d = 0
+        seg_q_len = seg_qe - seg_qs
+        for op, length in seg_ops:
+            if op == "M":
+                m_tot += length
+            elif op == "X":
+                x_tot += length
+            elif op == "I":
+                gap_i += 1
+            elif op == "D":
+                gap_d += 1
+        if m_tot < min_match_floor or seg_q_len <= 0:
+            continue
+        denom_gc = m_tot + x_tot + gap_i + gap_d
+        if (
+            denom_gc > 0
+            and (m_tot / denom_gc) + 1e-12 >= cluster_id
+            and _passes_local_window_id(
+                ops=seg_ops,
+                len_s=seg_q_len,
+                q_start=0,
+                q_end=seg_q_len,
+                min_sv_len=min_sv_len,
+                cluster_win_id=cluster_win_id,
+            )
+        ):
+            covered_t.append((seg_rs, seg_re))
+            covered_q.append((seg_qs, seg_qe))
+            continue
+
+        # Fallback: evaluate non-overlapping 50 bp target blocks along [seg_rs, seg_re)
+        seg_len = seg_re - seg_rs
+        n_blk = (seg_len + REF_SUB_BLOCK_SIZE - 1) // REF_SUB_BLOCK_SIZE
+        bm = [0] * n_blk
+        bx = [0] * n_blk
+        bi = [0] * n_blk
+        bd = [0] * n_blk
+        blk_qs = [seg_qe] * n_blk
+        blk_qe = [seg_qs] * n_blk
+        q_pos = seg_qs
+        r_pos = seg_rs
+        for op, length in seg_ops:
+            if op in ("M", "X", "D"):
+                rem = length
+                while rem > 0:
+                    rel_r = r_pos - seg_rs
+                    k_b = min(max(0, rel_r // REF_SUB_BLOCK_SIZE), n_blk - 1)
+                    b_abs_e = min(seg_rs + (k_b + 1) * REF_SUB_BLOCK_SIZE, seg_re)
+                    step = min(rem, max(1, b_abs_e - r_pos))
+                    if op == "M":
+                        bm[k_b] += step
+                    elif op == "X":
+                        bx[k_b] += step
+                    else:
+                        bd[k_b] += step
+                    if op != "D":
+                        if q_pos < blk_qs[k_b]:
+                            blk_qs[k_b] = q_pos
+                        if q_pos + step > blk_qe[k_b]:
+                            blk_qe[k_b] = q_pos + step
+                        q_pos += step
+                    r_pos += step
+                    rem -= step
+            elif op == "I":
+                rel_r = min(max(0, r_pos - seg_rs), seg_len - 1)
+                k_b = rel_r // REF_SUB_BLOCK_SIZE
+                bi[k_b] += length
+                if q_pos < blk_qs[k_b]:
+                    blk_qs[k_b] = q_pos
+                if q_pos + length > blk_qe[k_b]:
+                    blk_qe[k_b] = q_pos + length
+                q_pos += length
+
+        blk_ok = [False] * n_blk
+        for k_b in range(n_blk):
+            b_s = seg_rs + k_b * REF_SUB_BLOCK_SIZE
+            b_e = min(seg_rs + (k_b + 1) * REF_SUB_BLOCK_SIZE, seg_re)
+            l_k = b_e - b_s
+            m_k = bm[k_b]
+            x_k = bx[k_b]
+            i_k = bi[k_b]
+            d_k = bd[k_b]
+            den_k = m_k + x_k + i_k + d_k
+            is_tail_ok = (k_b == n_blk - 1 and k_b > 0 and blk_ok[k_b - 1])
+            if (
+                den_k > 0
+                and (m_k >= min_match_floor or is_tail_ok)
+                and (m_k + x_k) * 10 >= 9 * l_k
+                and (m_k + 1e-12) >= cluster_id * den_k
+            ):
+                blk_ok[k_b] = True
+                covered_t.append((b_s, b_e))
+                if blk_qs[k_b] < blk_qe[k_b]:
+                    covered_q.append((blk_qs[k_b], blk_qe[k_b]))
+
+    return merge_intervals(covered_t), merge_intervals(covered_q)
+
+
+def _clip_ops_to_unused(
+    ops: Sequence[tuple[str, int]],
+    q_st: int,
+    r_st: int,
+    q_used: Sequence[tuple[int, int]],
+    r_used: Sequence[tuple[int, int]],
+) -> list[tuple[int, int, int, int, list[tuple[str, int]]]]:
+    """
+    Split `ops` (covering query `[q_st, ...)` and forward target `[r_st, ...)`)
+    into maximal contiguous `(sub_q_s, sub_q_e, sub_r_s, sub_r_e, sub_ops)` chunks
+    disjoint from `q_used` and `r_used`.
+    """
+    if not q_used and not r_used:
+        q_cur = q_st
+        r_cur = r_st
+        for op, length in ops:
+            if op in ("M", "X", "I"):
+                q_cur += length
+            if op in ("M", "X", "D"):
+                r_cur += length
+        return [(q_st, q_cur, r_st, r_cur, list(ops))]
+
+    def _next_overlap_boundary(
+        pos: int, end_pos: int, used: Sequence[tuple[int, int]]
+    ) -> tuple[bool, int]:
+        for us, ue in used:
+            if ue <= pos:
+                continue
+            if us <= pos < ue:
+                return True, min(end_pos, ue)
+            return False, min(end_pos, us)
+        return False, end_pos
+
+    chunks: list[tuple[int, int, int, int, list[tuple[str, int]]]] = []
+    cur_qs = q_st
+    cur_rs = r_st
+    cur_ops: list[tuple[str, int]] = []
+    q_pos = q_st
+    r_pos = r_st
+
+    def _flush() -> None:
+        nonlocal cur_ops, cur_qs, cur_rs
+        if cur_ops and q_pos > cur_qs and r_pos > cur_rs:
+            chunks.append((cur_qs, q_pos, cur_rs, r_pos, cur_ops))
+        cur_ops = []
+        cur_qs = q_pos
+        cur_rs = r_pos
+
+    for op, length in ops:
+        if length <= 0:
+            continue
+        if op in ("M", "X"):
+            rem = length
+            while rem > 0:
+                q_in, q_lim = _next_overlap_boundary(q_pos, q_pos + rem, q_used)
+                r_in, r_lim = _next_overlap_boundary(r_pos, r_pos + rem, r_used)
+                step = min(q_lim - q_pos, r_lim - r_pos)
+                if step <= 0:
+                    step = 1
+                if q_in or r_in:
+                    _flush()
+                    q_pos += step
+                    r_pos += step
+                    cur_qs = q_pos
+                    cur_rs = r_pos
+                else:
+                    if not cur_ops:
+                        cur_qs = q_pos
+                        cur_rs = r_pos
+                    cur_ops.append((op, step))
+                    q_pos += step
+                    r_pos += step
+                rem -= step
+        elif op == "I":
+            rem = length
+            while rem > 0:
+                q_in, q_lim = _next_overlap_boundary(q_pos, q_pos + rem, q_used)
+                r_in, _ = _next_overlap_boundary(r_pos, r_pos + 1, r_used)
+                step = q_lim - q_pos
+                if step <= 0:
+                    step = 1
+                if q_in or r_in:
+                    _flush()
+                    q_pos += step
+                    cur_qs = q_pos
+                    cur_rs = r_pos
+                else:
+                    if not cur_ops:
+                        cur_qs = q_pos
+                        cur_rs = r_pos
+                    cur_ops.append(("I", step))
+                    q_pos += step
+                rem -= step
+        elif op == "D":
+            rem = length
+            while rem > 0:
+                q_in, _ = _next_overlap_boundary(q_pos, q_pos + 1, q_used)
+                r_in, r_lim = _next_overlap_boundary(r_pos, r_pos + rem, r_used)
+                step = r_lim - r_pos
+                if step <= 0:
+                    step = 1
+                if q_in or r_in:
+                    _flush()
+                    r_pos += step
+                    cur_qs = q_pos
+                    cur_rs = r_pos
+                else:
+                    if not cur_ops:
+                        cur_qs = q_pos
+                        cur_rs = r_pos
+                    cur_ops.append(("D", step))
+                    r_pos += step
+                rem -= step
+    _flush()
+    return chunks
+
+
+def _covered_ref_and_query_intervals_1to1(
+    branch_seq_up: str,
+    backbone_seq_up: str,
+    min_sv_len: int = 50,
+    cluster_id: float = 0.95,
+    cluster_win_id: float = 0.70,
+    aligner_cache: list[Any] | None = None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """
+    Compute sorted merged 0-based forward `(target_intervals, query_intervals)`
+    genuinely covered (1-to-1, non-overlapping across copies) between `branch_seq_up`
+    and `backbone_seq_up`.
+    """
+    len_q = len(branch_seq_up)
+    len_b = len(backbone_seq_up)
+    if len_q == 0 or len_b == 0:
+        return [], []
+    if branch_seq_up == backbone_seq_up:
+        return [(0, len_b)], [(0, len_q)]
+
+    if aligner_cache is None:
+        aligner_cache = [None, None]
+    if aligner_cache[0] is None and (len_q > EDLIB_MAX_LEN or len_b > EDLIB_MAX_LEN):
+        aligner_cache[0] = mappy.Aligner(seq=backbone_seq_up, preset="asm20", best_n=10)
+
+    def _get_cov_short_aligner() -> Any:
+        if aligner_cache[1] is None:
+            aligner_cache[1] = _make_short_mappy_aligner(backbone_seq_up)
+        return aligner_cache[1]
+
+    merged_ok, ts_full, te_full, _ = _check_similarity_merge_with_span(
+        seq_s=branch_seq_up,
+        seq_r=backbone_seq_up,
+        min_sv_len=min_sv_len,
+        cluster_id=cluster_id,
+        cluster_win_id=cluster_win_id,
+        aligner=aligner_cache[0],
+        cluster_cov=None,
+        short_aligner=_get_cov_short_aligner,
+    )
+    if merged_ok:
+        return [(ts_full, te_full)], [(0, len_q)]
+
+    if aligner_cache[0] is None:
+        aligner_cache[0] = mappy.Aligner(seq=backbone_seq_up, preset="asm20", best_n=10)
+    b_asm20 = aligner_cache[0]
+    asm20_fwd = [
+        h
+        for h in b_asm20.map(branch_seq_up, cs=True)
+        if int(h.strand) == 1 and getattr(h, "cs", None)
+    ]
+
+    need_short = len_q <= 20_000 or not asm20_fwd
+    short_fwd: list[Any] = []
+    if need_short:
+        if aligner_cache[1] is None:
+            aligner_cache[1] = _make_short_mappy_aligner(backbone_seq_up)
+        b_short = aligner_cache[1]
+        short_raw = [
+            h
+            for h in b_short.map(branch_seq_up, cs=True)
+            if int(h.strand) == 1 and getattr(h, "cs", None)
+        ]
+        short_fwd = _filter_shadowed_short_hits(asm20_fwd, short_raw)
+
+    all_fwd_hits = asm20_fwd + short_fwd
+    min_match_floor = min(_EDLIB_MIN_ALIGNED_CORE, len_b)
+
+    covered_ivs: list[tuple[int, int]] = []
+    q_used: list[tuple[int, int]] = []
+    r_used: list[tuple[int, int]] = []
+
+    if all_fwd_hits:
+        all_fwd_hits.sort(
+            key=lambda h: (
+                -int(h.mlen),
+                -(int(h.r_en) - int(h.r_st)),
+                int(h.q_st),
+                int(h.r_st),
+            )
+        )
+        for hit in all_fwd_hits:
+            ops = parse_cs_to_query_ops(hit.cs, strand=1)
+            chunks = _clip_ops_to_unused(
+                ops, int(hit.q_st), int(hit.r_st), q_used, r_used
+            )
+            for c_qs, c_qe, c_rs, c_re, c_ops in chunks:
+                c_cov, q_cov = _extract_high_id_target_intervals_from_ops(
+                    ops=c_ops,
+                    q_st=c_qs,
+                    r_st=c_rs,
+                    min_match_floor=min_match_floor,
+                    min_sv_len=min_sv_len,
+                    cluster_id=cluster_id,
+                    cluster_win_id=cluster_win_id,
+                )
+                if c_cov:
+                    covered_ivs.extend(c_cov)
+                    r_used = merge_intervals(r_used + c_cov)
+                    q_used = merge_intervals(q_used + q_cov)
+        return merge_intervals(covered_ivs), merge_intervals(q_used)
+
+    if len_q <= EDLIB_MAX_LEN and len_b <= EDLIB_MAX_LEN:
+        res_ed = edlib.align(branch_seq_up, backbone_seq_up, mode="HW", task="path")
+        cigar_ed = res_ed.get("cigar")
+        locs_ed = res_ed.get("locations") or []
+        if cigar_ed and locs_ed:
+            t_s_ed, t_e_incl = locs_ed[0]
+            t_e_ed = t_e_incl + 1
+            if 0 <= t_s_ed < t_e_ed <= len_b:
+                ops_ed = parse_edlib_cigar_to_ops(
+                    cigar_ed,
+                    seq_s=branch_seq_up,
+                    seq_r=backbone_seq_up[t_s_ed:t_e_ed],
+                )
+                cov_t_ed, cov_q_ed = _extract_high_id_target_intervals_from_ops(
+                    ops=ops_ed,
+                    q_st=0,
+                    r_st=t_s_ed,
+                    min_match_floor=min_match_floor,
+                    min_sv_len=min_sv_len,
+                    cluster_id=cluster_id,
+                    cluster_win_id=cluster_win_id,
+                )
+                return cov_t_ed, cov_q_ed
+
+    return [], []
+
+
+def covered_ref_intervals_from_branch(
+    branch_seq_up: str,
+    backbone_seq_up: str,
+    min_sv_len: int = 50,
+    cluster_id: float = 0.95,
+    cluster_win_id: float = 0.70,
+    aligner_cache: list[Any] | None = None,
+    r_used_init: Sequence[tuple[int, int]] = (),
+    q_used_init: Sequence[tuple[int, int]] = (),
+) -> list[tuple[int, int]]:
+    """
+    Compute sorted merged 0-based forward intervals on `backbone_seq_up` that are
+    genuinely covered (1-to-1, non-overlapping across copies and respecting any
+    pre-reserved `r_used_init` / `q_used_init` intervals) by `branch_seq_up`.
+
+    Used by DEL calling to suppress false deletions on equal/homologous sequences
+    with distinct node IDs while preserving real `>= min_sv_len` deletions on
+    partially matching branches, shared-node/repeat contractions, and 1-copy vs 2-copy contractions.
+    """
+    len_q = len(branch_seq_up)
+    len_b = len(backbone_seq_up)
+    if len_q == 0 or len_b == 0:
+        return []
+
+    if not r_used_init and not q_used_init:
+        return _covered_ref_and_query_intervals_1to1(
+            branch_seq_up=branch_seq_up,
+            backbone_seq_up=backbone_seq_up,
+            min_sv_len=min_sv_len,
+            cluster_id=cluster_id,
+            cluster_win_id=cluster_win_id,
+            aligner_cache=aligner_cache,
+        )[0]
+
+    q_free = complement_intervals(len_q, q_used_init)
+    r_free = complement_intervals(len_b, r_used_init)
+    if not q_free or not r_free:
+        return []
+
+    if len(q_free) * len(r_free) <= 64:
+        r_rem_by_idx: list[list[tuple[int, int]]] = [[(rs, re)] for rs, re in r_free]
+        total_r_cov: list[tuple[int, int]] = []
+        for qs, qe in q_free:
+            q_rem_list: list[tuple[int, int]] = [(qs, qe)]
+            for r_idx in range(len(r_free)):
+                if not q_rem_list or not r_rem_by_idx[r_idx]:
+                    continue
+                changed = True
+                while changed and q_rem_list and r_rem_by_idx[r_idx]:
+                    changed = False
+                    for c_qs, c_qe in list(q_rem_list):
+                        if c_qe <= c_qs:
+                            continue
+                        found_hit = False
+                        for c_rs, c_re in list(r_rem_by_idx[r_idx]):
+                            if c_re <= c_rs:
+                                continue
+                            sub_t, sub_q = _covered_ref_and_query_intervals_1to1(
+                                branch_seq_up=branch_seq_up[c_qs:c_qe],
+                                backbone_seq_up=backbone_seq_up[c_rs:c_re],
+                                min_sv_len=min_sv_len,
+                                cluster_id=cluster_id,
+                                cluster_win_id=cluster_win_id,
+                                aligner_cache=None,
+                            )
+                            if sub_t:
+                                shifted_t = [
+                                    (c_rs + ts, c_rs + te) for ts, te in sub_t
+                                ]
+                                shifted_q = [
+                                    (c_qs + qs_i, c_qs + qe_i)
+                                    for qs_i, qe_i in sub_q
+                                ]
+                                total_r_cov.extend(shifted_t)
+                                r_rem_by_idx[r_idx] = subtract_intervals(
+                                    r_rem_by_idx[r_idx], shifted_t
+                                )
+                                if shifted_q:
+                                    q_rem_list = subtract_intervals(
+                                        q_rem_list, shifted_q
+                                    )
+                                changed = True
+                                found_hit = True
+                                break
+                        if found_hit:
+                            break
+        return merge_intervals(total_r_cov)
+
+    sep_len = max(min_sv_len, 64)
+    sep_seq = "N" * sep_len
+    j_parts: list[str] = []
+    j_blocks: list[tuple[int, int, int]] = []
+    j_sep_ivs: list[tuple[int, int]] = []
+    j_cur = 0
+    for idx_rf, (rs, re) in enumerate(r_free):
+        if idx_rf > 0:
+            j_parts.append(sep_seq)
+            j_sep_ivs.append((j_cur, j_cur + sep_len))
+            j_cur += sep_len
+        j_len = re - rs
+        j_parts.append(backbone_seq_up[rs:re])
+        j_blocks.append((j_cur, j_cur + j_len, rs))
+        j_cur += j_len
+    r_joined = "".join(j_parts)
+    r_used_j: list[tuple[int, int]] = list(j_sep_ivs)
+    b_j_asm20 = mappy.Aligner(seq=r_joined, preset="asm20", best_n=10)
+    b_j_short: Any | None = None
+    total_r_cov_many: list[tuple[int, int]] = []
+    min_match_floor = min(_EDLIB_MIN_ALIGNED_CORE, len(r_joined))
+    j_block_starts = [blk[0] for blk in j_blocks]
+
+    def _map_joined_iv_to_orig(j_s_cov: int, j_e_cov: int) -> None:
+        b_pos = max(0, bisect.bisect_right(j_block_starts, j_s_cov) - 1)
+        while b_pos < len(j_blocks):
+            blk_s, blk_e, orig_rs = j_blocks[b_pos]
+            if blk_s >= j_e_cov:
+                break
+            ov_s = max(blk_s, j_s_cov)
+            ov_e = min(blk_e, j_e_cov)
+            if ov_s < ov_e:
+                total_r_cov_many.append(
+                    (orig_rs + (ov_s - blk_s), orig_rs + (ov_e - blk_s))
+                )
+            b_pos += 1
+
+    for qs, qe in q_free:
+        q_sub = branch_seq_up[qs:qe]
+        if not q_sub:
+            continue
+        a_fwd = [
+            h
+            for h in b_j_asm20.map(q_sub, cs=True)
+            if int(h.strand) == 1 and getattr(h, "cs", None)
+        ]
+        s_fwd: list[Any] = []
+        if len(q_sub) <= 20_000 or not a_fwd:
+            if b_j_short is None:
+                b_j_short = _make_short_mappy_aligner(r_joined)
+            s_raw = [
+                h
+                for h in b_j_short.map(q_sub, cs=True)
+                if int(h.strand) == 1 and getattr(h, "cs", None)
+            ]
+            s_fwd = _filter_shadowed_short_hits(a_fwd, s_raw)
+        hits_sub = a_fwd + s_fwd
+        if not hits_sub:
+            continue
+        hits_sub.sort(
+            key=lambda h: (
+                -int(h.mlen),
+                -(int(h.r_en) - int(h.r_st)),
+                int(h.q_st),
+                int(h.r_st),
+            )
+        )
+        q_used_sub: list[tuple[int, int]] = []
+        for hit in hits_sub:
+            ops_h = parse_cs_to_query_ops(hit.cs, strand=1)
+            chunks = _clip_ops_to_unused(
+                ops_h, int(hit.q_st), int(hit.r_st), q_used_sub, r_used_j
+            )
+            for c_qs, c_qe, c_rs, c_re, c_ops in chunks:
+                c_cov, q_cov = _extract_high_id_target_intervals_from_ops(
+                    ops=c_ops,
+                    q_st=c_qs,
+                    r_st=c_rs,
+                    min_match_floor=min_match_floor,
+                    min_sv_len=min_sv_len,
+                    cluster_id=cluster_id,
+                    cluster_win_id=cluster_win_id,
+                )
+                if c_cov:
+                    for js, je in c_cov:
+                        _map_joined_iv_to_orig(js, je)
+                    r_used_j = merge_intervals(r_used_j + c_cov)
+                    q_used_sub = merge_intervals(q_used_sub + q_cov)
+
+    return merge_intervals(total_r_cov_many)
 
 
 def check_similarity_merge(
@@ -1550,6 +2624,8 @@ def check_similarity_merge(
     cluster_id: float = 0.95,
     cluster_win_id: float = 0.70,
     aligner: Any | None = None,
+    cluster_cov: float | None = None,
+    short_aligner: Any | None = None,
 ) -> bool:
     """
     4-criterion similarity clustering check (§3.6.3) testing whether candidate `seq_s`
@@ -1587,4 +2663,6 @@ def check_similarity_merge(
         cluster_id=cluster_id,
         cluster_win_id=cluster_win_id,
         aligner=aligner,
+        cluster_cov=cluster_cov,
+        short_aligner=short_aligner,
     )[0]

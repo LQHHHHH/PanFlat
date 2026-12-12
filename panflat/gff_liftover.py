@@ -644,7 +644,28 @@ def liftover_gff3_lines(
                 for ch in reversed(child_containers_to_visit):
                     dfs_stack.append((ch, False))
 
-    eff_bounds_by_row: dict[int, tuple[int, int]] = {}
+    def _compute_intron_intervals(
+        feats: Sequence[_ParsedGFFFeature],
+    ) -> list[tuple[int, int]]:
+        """Return strictly internal gaps between merged exonic (or CDS/UTR) blocks."""
+        spans = sorted((f.s0, f.e0) for f in feats if f.s0 < f.e0)
+        if len(spans) < 2:
+            return []
+        merged: list[tuple[int, int]] = []
+        cur_s, cur_e = spans[0]
+        for s, e in spans[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                merged.append((cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged.append((cur_s, cur_e))
+        return [
+            (merged[i][1], merged[i + 1][0])
+            for i in range(len(merged) - 1)
+            if merged[i][1] < merged[i + 1][0]
+        ]
+
     for feat in container_postorder:
         desc = _get_descendants(feat)
         desc_exons = [d for d in desc if d.ftype == "exon"]
@@ -657,7 +678,6 @@ def liftover_gff3_lines(
 
         eff_s0 = min([feat.s0, *(d.s0 for d in desc)]) if desc else feat.s0
         eff_e0 = max([feat.e0, *(d.e0 for d in desc)]) if desc else feat.e0
-        eff_bounds_by_row[feat.row_idx] = (eff_s0, eff_e0)
 
         direct_children = (
             children_by_parent.get(feat.feat_id, ()) if feat.feat_id else ()
@@ -679,6 +699,8 @@ def liftover_gff3_lines(
         internal_pts = ins_positions[lo_p:hi_p] if lo_p < hi_p else []
 
         if not child_containers:
+            intron_blocks = desc_exons if desc_exons else (desc_cds + desc_utrs)
+            intron_gaps = _compute_intron_intervals(intron_blocks)
             for p in internal_pts:
                 if any(c.s0 < p < c.e0 for c in desc_cds):
                     status_set.add("cds_split_by_insertion")
@@ -688,7 +710,7 @@ def liftover_gff3_lines(
                 ):
                     status_set.add("utr_insertion")
                     ev_ids.extend(ins_event_ids_by_pos.get(p, ()))
-                elif not any(e.s0 <= p <= e.e0 for e in desc_exons):
+                elif any(gs < p < ge for gs, ge in intron_gaps):
                     status_set.add("intronic_insertion")
                     ev_ids.extend(ins_event_ids_by_pos.get(p, ()))
         else:
@@ -704,6 +726,8 @@ def liftover_gff3_lines(
                     if d.ftype in ("five_prime_UTR", "three_prime_UTR", "UTR")
                 ]
                 dir_exons = [d for d in direct_splittable if d.ftype == "exon"]
+                dir_intron_blocks = dir_exons if dir_exons else (dir_cds + dir_utrs)
+                dir_intron_gaps = _compute_intron_intervals(dir_intron_blocks)
                 for p in internal_pts:
                     if any(c.s0 < p < c.e0 for c in dir_cds):
                         status_set.add("cds_split_by_insertion")
@@ -713,18 +737,9 @@ def liftover_gff3_lines(
                     ):
                         status_set.add("utr_insertion")
                         ev_ids.extend(ins_event_ids_by_pos.get(p, ()))
-
-            cc_spans = [
-                eff_bounds_by_row.get(cc.row_idx, (cc.s0, cc.e0))
-                for cc in child_containers
-            ]
-            for p in internal_pts:
-                in_any_cc = any(cs < p < ce for cs, ce in cc_spans)
-                if not in_any_cc and not any(
-                    e.s0 <= p <= e.e0 for e in desc_exons
-                ):
-                    status_set.add("intronic_insertion")
-                    ev_ids.extend(ins_event_ids_by_pos.get(p, ()))
+                    elif any(gs < p < ge for gs, ge in dir_intron_gaps):
+                        status_set.add("intronic_insertion")
+                        ev_ids.extend(ins_event_ids_by_pos.get(p, ()))
 
         for d in desc:
             if d.splice_site_proximal:

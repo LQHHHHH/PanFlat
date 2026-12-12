@@ -524,6 +524,477 @@ def run_qc(
 compute_qc_metrics = run_qc
 
 
+_SV_ALLELE_HDR_RE = re.compile(r"(\d+):len=(\d+),src=")
+_SV_ALLELE_CNV_TAIL_RE = re.compile(
+    r",n=(\d+),unit=(.*?),k_ref=(\d+),k_alt=(\d+)(?:,multi_hit=[01])?(?=;\d+:len=\d+,src=|$)"
+)
+_SV_ALLELE_STD_TAIL_RE = re.compile(
+    r",n=(\d+)(?:,partial_content=[01])?(?:,repeat_residual=[01])?(?:,multi_hit=[01])?(?=;\d+:len=\d+,src=|$)"
+)
+_SV_ALLELE_CNV_FALLBACK_RE = re.compile(
+    r"(.*?),n=(\d+),unit=(.*?),k_ref=(\d+),k_alt=(\d+)(?:,multi_hit=[01])?(?=;\d+:len=\d+,src=|$)"
+)
+_SV_ALLELE_STD_FALLBACK_RE = re.compile(
+    r"(.*?),n=(\d+)(?:,partial_content=[01])?(?:,repeat_residual=[01])?(?:,multi_hit=[01])?(?=;\d+:len=\d+,src=|$)"
+)
+
+
+def _parse_sv_alleles_field(
+    alleles_raw: str,
+    is_cnv: bool,
+    known_haps: Sequence[str],
+) -> list[tuple[str, dict[str, str], int]] | None:
+    """
+    Parse PanFlat `sv.tsv` `alleles` strings using exact entry grammar rather than
+    naive `;`/`,` splitting so sample/haplotype names containing `;` or `,` parse intact.
+    """
+    n_raw = len(alleles_raw)
+    if n_raw == 0:
+        return None
+    known_haps_desc = sorted({h for h in known_haps if h}, key=len, reverse=True)
+    tail_re = _SV_ALLELE_CNV_TAIL_RE if is_cnv else _SV_ALLELE_STD_TAIL_RE
+    fallback_re = (
+        _SV_ALLELE_CNV_FALLBACK_RE if is_cnv else _SV_ALLELE_STD_FALLBACK_RE
+    )
+
+    entries: list[tuple[str, dict[str, str], int]] = []
+    pos = 0
+    while pos < n_raw:
+        m_hdr = _SV_ALLELE_HDR_RE.match(alleles_raw, pos)
+        if m_hdr is None:
+            return None
+        idx_str, len_str = m_hdr.group(1), m_hdr.group(2)
+        cur = m_hdr.end()
+
+        src_val: str | None = None
+        m_tail: re.Match[str] | None = None
+        for hap in known_haps_desc:
+            if alleles_raw.startswith(hap, cur):
+                m_cand = tail_re.match(alleles_raw, cur + len(hap))
+                if m_cand is not None:
+                    src_val = hap
+                    m_tail = m_cand
+                    break
+
+        if m_tail is not None and src_val is not None:
+            if is_cnv:
+                n_str, unit_str, k_ref_s, k_alt_s = m_tail.groups()
+                kv = {
+                    "len": len_str,
+                    "src": src_val,
+                    "n": n_str,
+                    "unit": unit_str,
+                    "k_ref": k_ref_s,
+                    "k_alt": k_alt_s,
+                }
+            else:
+                n_str = m_tail.group(1)
+                kv = {"len": len_str, "src": src_val, "n": n_str}
+            end_pos = m_tail.end()
+        else:
+            m_fb = fallback_re.match(alleles_raw, cur)
+            if m_fb is None:
+                return None
+            if is_cnv:
+                src_fb, n_str, unit_str, k_ref_s, k_alt_s = m_fb.groups()
+                kv = {
+                    "len": len_str,
+                    "src": src_fb,
+                    "n": n_str,
+                    "unit": unit_str,
+                    "k_ref": k_ref_s,
+                    "k_alt": k_alt_s,
+                }
+            else:
+                src_fb, n_str = m_fb.groups()
+                kv = {"len": len_str, "src": src_fb, "n": n_str}
+            end_pos = m_fb.end()
+
+        try:
+            n_val = int(n_str)
+        except ValueError:
+            return None
+        entries.append((idx_str, kv, n_val))
+
+        if end_pos < n_raw:
+            if alleles_raw[end_pos] != ";" or end_pos + 1 >= n_raw:
+                return None
+            pos = end_pos + 1
+        else:
+            pos = end_pos
+
+    return entries if entries else None
+
+
+_VALID_SV_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "INS",
+        "DEL",
+        "CNV",
+        "INV",
+        "INV_DISPLACED",
+        "INV_EDGE",
+        "INV_CONFLICT",
+        "LARGE_JUMP",
+        "DUP_TRA",
+        "CEN_ISLAND",
+    }
+)
+_STD_SV_EVENT_ID_RE = re.compile(
+    r"^(.+)_(CEN_ISLAND|INV_DISPLACED|INV_CONFLICT|LARGE_JUMP|INV_EDGE|DUP_TRA|INS|DEL|CNV|INV)_(\d+)$"
+)
+
+
+def _is_canonical_nonneg_int(raw: str) -> bool:
+    """Return True iff `raw` is a canonical non-negative ASCII decimal integer ('0' or '[1-9][0-9]*')."""
+    return (
+        bool(raw)
+        and raw.isascii()
+        and raw.isdigit()
+        and (len(raw) == 1 or raw[0] != "0")
+    )
+
+
+def _verify_sv_genotypes_consistency(
+    sv_rows: Sequence[Mapping[str, str]],
+    gt_hdr: Sequence[str],
+    gt_rows: Sequence[Mapping[str, str]],
+    err_fn: Any,
+    *,
+    valid_chroms: set[str] | None = None,
+    chrom_bounds: Mapping[str, tuple[int, int]] | None = None,
+    ref_hap_by_chrom: Mapping[str, str] | None = None,
+    cen_ref_status_by_key: Mapping[tuple[str, str, str], tuple[str, str]] | None = None,
+) -> None:
+    """Verify 1-to-1 correspondence and allele/carrier counts between sv.tsv and genotypes.tsv."""
+    if not gt_hdr or gt_hdr[0] != "event_id":
+        err_fn("INV2", f"genotypes.tsv header mismatch: {list(gt_hdr)}")
+        return
+
+    sv_by_id: dict[str, Mapping[str, str]] = {}
+    for ev in sv_rows:
+        eid = ev.get("event_id", "")
+        if eid in sv_by_id:
+            err_fn("INV2", f"Duplicate event_id '{eid}' in sv.tsv")
+        else:
+            sv_by_id[eid] = ev
+
+    gt_by_id: dict[str, Mapping[str, str]] = {}
+    for grow in gt_rows:
+        eid = grow.get("event_id", "")
+        if eid in gt_by_id:
+            err_fn("INV2", f"Duplicate event_id '{eid}' in genotypes.tsv")
+        else:
+            gt_by_id[eid] = grow
+
+    if set(sv_by_id.keys()) != set(gt_by_id.keys()):
+        missing_gt = sorted(set(sv_by_id.keys()) - set(gt_by_id.keys()))
+        extra_gt = sorted(set(gt_by_id.keys()) - set(sv_by_id.keys()))
+        err_fn(
+            "INV2",
+            f"sv.tsv vs genotypes.tsv event_id mismatch: missing_in_gt={missing_gt[:5]}, extra_in_gt={extra_gt[:5]}",
+        )
+        return
+
+    hap_cols = list(gt_hdr[1:])
+    for ev in sv_rows:
+        eid = ev["event_id"]
+        grow = gt_by_id[eid]
+        vals = [grow[h] for h in hap_cols]
+        n_called_raw = ev["n_called"]
+        n_carrier_raw = ev["n_carrier"]
+        try:
+            n_called_sv = int(n_called_raw)
+            n_carrier_sv = int(n_carrier_raw)
+        except ValueError as exc:
+            err_fn("INV2", f"Invalid n_carrier/n_called integer for {eid}: {exc}")
+            continue
+        if not _is_canonical_nonneg_int(n_called_raw):
+            err_fn("INV2", f"{eid}: non-canonical n_called '{n_called_raw}' in sv.tsv")
+        if not _is_canonical_nonneg_int(n_carrier_raw):
+            err_fn("INV2", f"{eid}: non-canonical n_carrier '{n_carrier_raw}' in sv.tsv")
+
+        obs_called = sum(1 for v in vals if v != ".")
+        if n_called_sv != obs_called:
+            err_fn(
+                "INV2",
+                f"{eid}: sv.tsv n_called={n_called_sv} != genotypes.tsv called count {obs_called}",
+            )
+
+        gt_ints: list[int] = []
+        non_int_gts: list[str] = []
+        for v in vals:
+            if v == ".":
+                continue
+            if not _is_canonical_nonneg_int(v):
+                err_fn(
+                    "INV2",
+                    f"{eid}: non-canonical genotype value '{v}' in genotypes.tsv",
+                )
+                if v.isascii() and v.isdigit():
+                    gt_ints.append(int(v))
+                else:
+                    non_int_gts.append(v)
+            else:
+                gt_ints.append(int(v))
+
+        ev_type = ev.get("type", "")
+        alleles_raw = ev.get("alleles", "").strip()
+        if not alleles_raw or alleles_raw == ".":
+            err_fn("INV2", f"{eid}: empty alleles field in sv.tsv")
+            continue
+
+        parsed_entries = _parse_sv_alleles_field(
+            alleles_raw=alleles_raw,
+            is_cnv=(ev_type == "CNV"),
+            known_haps=hap_cols,
+        )
+        if parsed_entries is None:
+            err_fn("INV2", f"{eid}: malformed alleles field '{alleles_raw}' in sv.tsv")
+            continue
+
+        seen_idx_int: set[int] = set()
+        for idx_str, kv, _ in parsed_entries:
+            if not _is_canonical_nonneg_int(idx_str):
+                err_fn(
+                    "INV2",
+                    f"{eid}: non-canonical allele index '{idx_str}' in sv.tsv alleles '{alleles_raw}'",
+                )
+            len_str = kv.get("len", "")
+            if not _is_canonical_nonneg_int(len_str):
+                err_fn(
+                    "INV2",
+                    f"{eid}: non-canonical allele len '{len_str}' in sv.tsv alleles '{alleles_raw}'",
+                )
+            n_raw = kv.get("n", "")
+            if not _is_canonical_nonneg_int(n_raw):
+                err_fn(
+                    "INV2",
+                    f"{eid}: non-canonical allele n '{n_raw}' in sv.tsv alleles '{alleles_raw}'",
+                )
+            idx_int = int(idx_str)
+            if idx_int in seen_idx_int:
+                err_fn(
+                    "INV2",
+                    f"{eid}: duplicate allele index '{idx_str}' in sv.tsv alleles '{alleles_raw}'",
+                )
+            seen_idx_int.add(idx_int)
+
+        sum_allele_n = 0
+        if ev_type == "CNV":
+            if 0 in seen_idx_int:
+                err_fn(
+                    "INV2",
+                    f"{eid}: CNV sv.tsv alleles cannot declare display index '0' in '{alleles_raw}'",
+                )
+            k_ref_ints: set[int] = set()
+            missing_k_ref = False
+            for idx_str, kv, _ in parsed_entries:
+                k_ref_s = kv.get("k_ref")
+                if k_ref_s is None:
+                    missing_k_ref = True
+                    continue
+                if not _is_canonical_nonneg_int(k_ref_s):
+                    err_fn(
+                        "INV2",
+                        f"{eid}: non-canonical CNV k_ref '{k_ref_s}' in sv.tsv alleles '{alleles_raw}'",
+                    )
+                k_ref_ints.add(int(k_ref_s))
+            if missing_k_ref or len(k_ref_ints) != 1:
+                err_fn(
+                    "INV2",
+                    f"{eid}: CNV event missing or inconsistent k_ref in alleles '{alleles_raw}'",
+                )
+                continue
+            k_ref_int = next(iter(k_ref_ints))
+            obs_carrier = sum(1 for v_i in gt_ints if v_i != k_ref_int) + len(
+                non_int_gts
+            )
+            if n_carrier_sv != obs_carrier:
+                err_fn(
+                    "INV2",
+                    f"{eid}: CNV n_carrier={n_carrier_sv} != genotypes.tsv non-ref count {obs_carrier}",
+                )
+            seen_k_alt_int: set[int] = set()
+            for idx_str, kv, n_val in parsed_entries:
+                k_alt_val = kv.get("k_alt")
+                if k_alt_val is None:
+                    err_fn("INV2", f"{eid}: CNV allele '{idx_str}' missing k_alt")
+                    continue
+                if not _is_canonical_nonneg_int(k_alt_val):
+                    err_fn(
+                        "INV2",
+                        f"{eid}: non-canonical CNV k_alt '{k_alt_val}' in sv.tsv alleles '{alleles_raw}'",
+                    )
+                k_alt_int = int(k_alt_val)
+                if k_alt_int == k_ref_int:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: CNV allele '{idx_str}' has k_alt={k_alt_val} equal to k_ref={k_ref_int}",
+                    )
+                if k_alt_int in seen_k_alt_int:
+                    raw_note = (
+                        f" (raw '{k_alt_val}')"
+                        if k_alt_val != str(k_alt_int)
+                        else ""
+                    )
+                    err_fn(
+                        "INV2",
+                        f"{eid}: duplicate CNV k_alt={k_alt_int}{raw_note} in sv.tsv alleles '{alleles_raw}'",
+                    )
+                seen_k_alt_int.add(k_alt_int)
+                obs_alt = sum(1 for v_i in gt_ints if v_i == k_alt_int)
+                if n_val != obs_alt:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: CNV allele {idx_str} (k_alt={k_alt_val}) n={n_val} != genotypes.tsv count {obs_alt}",
+                    )
+                sum_allele_n += n_val
+            undeclared_cnv = sorted(
+                {
+                    str(v_i)
+                    for v_i in gt_ints
+                    if v_i != k_ref_int and v_i not in seen_k_alt_int
+                }
+                | set(non_int_gts)
+            )
+            if undeclared_cnv:
+                err_fn(
+                    "INV2",
+                    f"{eid}: genotypes.tsv contains undeclared CNV allele value(s) {','.join(undeclared_cnv)}",
+                )
+            exp_ref_gt = str(k_ref_int)
+        else:
+            if 0 in seen_idx_int:
+                err_fn(
+                    "INV2",
+                    f"{eid}: non-CNV sv.tsv alleles cannot declare reference index '0' in '{alleles_raw}'",
+                )
+            obs_carrier = sum(1 for v_i in gt_ints if v_i != 0) + len(non_int_gts)
+            if n_carrier_sv != obs_carrier:
+                err_fn(
+                    "INV2",
+                    f"{eid}: n_carrier={n_carrier_sv} != genotypes.tsv non-ref count {obs_carrier}",
+                )
+            for idx_str, _, n_val in parsed_entries:
+                idx_int = int(idx_str)
+                obs_idx = sum(1 for v_i in gt_ints if v_i == idx_int)
+                if n_val != obs_idx:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: allele {idx_str} n={n_val} != genotypes.tsv count {obs_idx}",
+                    )
+                sum_allele_n += n_val
+            undeclared_gt = sorted(
+                {
+                    str(v_i)
+                    for v_i in gt_ints
+                    if v_i != 0 and v_i not in seen_idx_int
+                }
+                | set(non_int_gts)
+            )
+            if undeclared_gt:
+                err_fn(
+                    "INV2",
+                    f"{eid}: genotypes.tsv contains undeclared allele index(es) {','.join(undeclared_gt)}",
+                )
+            exp_ref_gt = "0"
+
+        ev_chrom = ev.get("chrom", "")
+        if ev_type not in _VALID_SV_EVENT_TYPES:
+            err_fn(
+                "INV2",
+                f"{eid}: unknown SV event type '{ev_type}' in sv.tsv",
+            )
+        else:
+            exp_eid_prefix = f"{ev_chrom}_{ev_type}_"
+            if eid.startswith(exp_eid_prefix):
+                eid_seq = eid[len(exp_eid_prefix) :]
+                if not (_is_canonical_nonneg_int(eid_seq) and int(eid_seq) >= 1):
+                    err_fn(
+                        "INV2",
+                        f"{eid}: event_id sequence suffix '{eid_seq}' is not a canonical positive integer",
+                    )
+            else:
+                matched_chrom_prefs = [
+                    c_cand
+                    for c_cand in (valid_chroms or ())
+                    if eid.startswith(f"{c_cand}_")
+                ]
+                if matched_chrom_prefs:
+                    best_c_pref = max(matched_chrom_prefs, key=len)
+                    if best_c_pref != ev_chrom:
+                        err_fn(
+                            "INV2",
+                            f"{eid}: event_id chromosome prefix '{best_c_pref}' mismatches sv.tsv chrom='{ev_chrom}'",
+                        )
+                if _STD_SV_EVENT_ID_RE.match(eid) is not None:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: event_id does not match '<chrom>_<type>_<seq>' for chrom='{ev_chrom}', type='{ev_type}'",
+                    )
+
+        if valid_chroms is not None and ev_chrom not in valid_chroms:
+            err_fn(
+                "INV2",
+                f"{eid}: unknown chromosome '{ev_chrom}' in sv.tsv (expected one of {sorted(valid_chroms)})",
+            )
+        else:
+            if chrom_bounds is not None and ev_chrom in chrom_bounds:
+                ref_len_c, pan_len_c = chrom_bounds[ev_chrom]
+                try:
+                    ev_rs = int(ev["ref_start"])
+                    ev_re = int(ev["ref_end"])
+                    ev_ps = int(ev["pan_start"])
+                    ev_pe = int(ev["pan_end"])
+                except (KeyError, ValueError) as exc:
+                    err_fn("INV2", f"{eid}: invalid coordinate integer in sv.tsv: {exc}")
+                else:
+                    if not (0 <= ev_rs <= ev_re <= ref_len_c):
+                        err_fn(
+                            "INV2",
+                            f"{eid}: sv.tsv ref[{ev_rs},{ev_re}) out of bounds for '{ev_chrom}' (ref_len={ref_len_c})",
+                        )
+                    if not (0 <= ev_ps <= ev_pe <= pan_len_c):
+                        err_fn(
+                            "INV2",
+                            f"{eid}: sv.tsv pan[{ev_ps},{ev_pe}) out of bounds for '{ev_chrom}' (pan_len={pan_len_c})",
+                        )
+            if ref_hap_by_chrom is not None:
+                ref_hap_ev = ref_hap_by_chrom.get(ev_chrom, "")
+                if not ref_hap_ev:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: unable to resolve reference haplotype for chromosome '{ev_chrom}'",
+                    )
+                elif ref_hap_ev not in grow:
+                    err_fn(
+                        "INV2",
+                        f"{eid}: reference haplotype '{ref_hap_ev}' for '{ev_chrom}' missing from genotypes.tsv header",
+                    )
+                else:
+                    if ev_type == "CEN_ISLAND" and cen_ref_status_by_key is not None:
+                        st_pair = cen_ref_status_by_key.get(
+                            (ev_chrom, ev.get("region_id", ""), ref_hap_ev)
+                        )
+                        if st_pair is not None and (
+                            st_pair[0] != "complete" or st_pair[1] != "complete"
+                        ):
+                            exp_ref_gt = "."
+                    ref_gt_val = grow[ref_hap_ev]
+                    if ref_gt_val != exp_ref_gt:
+                        err_fn(
+                            "INV2",
+                            f"{eid}: reference haplotype '{ref_hap_ev}' must have genotype '{exp_ref_gt}' in genotypes.tsv, got '{ref_gt_val}'",
+                        )
+
+        if sum_allele_n != n_carrier_sv:
+            err_fn(
+                "INV2",
+                f"{eid}: sum(allele n)={sum_allele_n} != n_carrier={n_carrier_sv}",
+            )
+
+
 def _parse_tsv_file(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     if not path.is_file():
         return [], []
@@ -697,6 +1168,8 @@ class _GFAPathMeta:
     hap_id: str
     seqid: str
     is_w_line: bool
+    w_start: int | None = None
+    w_end: int | None = None
 
 
 def _parse_pansn_meta(path_name: str) -> tuple[str, str, str, str]:
@@ -1094,6 +1567,8 @@ def _parse_gfa_paths_and_walks(
                                 f"{sample}#{hap}",
                                 seqid,
                                 True,
+                                w_start=start,
+                                w_end=end,
                             )
                             fast_metas.append(meta_w)
                             reqs = _matching_reqs(key_with_coords, key_plain)
@@ -1148,6 +1623,8 @@ def _parse_gfa_paths_and_walks(
                                 f"{sample}#{hap}",
                                 seqid,
                                 True,
+                                w_start=start,
+                                w_end=computed_end,
                             )
                             fast_metas.append(meta_w)
                         reqs = _matching_reqs(key_with_coords, key_plain)
@@ -1329,6 +1806,8 @@ def _parse_gfa_paths_and_walks(
             f"{sample}#{hap}",
             seqid,
             True,
+            w_start=start,
+            w_end=computed_end,
         )
         if out_path_metas is not None:
             out_path_metas.append(meta_w_s)
@@ -2171,6 +2650,8 @@ def verify_build_outputs(
     is_large_offsets = offsets_path.stat().st_size > 2_000_000
     explicit_backbone = backbone_prefix is not None
     gfa_path_metas: list[_GFAPathMeta] = []
+    ref_hap_by_chrom: dict[str, str] = {}
+    cen_ref_status_by_key: dict[tuple[str, str, str], tuple[str, str]] | None = None
 
     try:
         pan_records = parse_fasta(str(pan_fa_path))
@@ -2190,6 +2671,7 @@ def verify_build_outputs(
             explicit_backbone=explicit_backbone,
         )
         sv_hdr, sv_rows = _parse_tsv_file(sv_path)
+        gt_hdr, gt_rows = _parse_tsv_file(genotypes_path)
         ins_hdr, ins_rows = _parse_tsv_file(inserts_path)
         unres_hdr, unres_rows = _parse_tsv_file(unresolved_path)
 
@@ -2245,31 +2727,42 @@ def verify_build_outputs(
             out_ref_path_steps=ref_path_steps if sc_queries else None,
             backbone_prefix=eff_backbone_prefix if sc_queries else None,
         )
+        is_multi_chrom_bundle = len(pan_records) > 1 or (
+            summary_kv.get("chrom_count", "").isdigit()
+            and int(summary_kv["chrom_count"]) > 1
+        )
+
+        def _cand_gfa_metas_for_chrom(
+            tc_name: str, rec_rp_val: str
+        ) -> list[_GFAPathMeta]:
+            if not is_multi_chrom_bundle:
+                return gfa_path_metas
+            rp_base_val = _strip_w_coord_suffix(rec_rp_val) if rec_rp_val else ""
+            return [
+                m
+                for m in gfa_path_metas
+                if m.seqid == tc_name
+                or _strip_w_coord_suffix(m.seqid) == tc_name
+                or m.src_path == tc_name
+                or m.pan_name == tc_name
+                or (
+                    rec_rp_val
+                    and (
+                        m.src_path == rec_rp_val
+                        or _strip_w_coord_suffix(m.src_path) == rp_base_val
+                        or m.src_path == f"{tc_name}::{rec_rp_val}"
+                    )
+                )
+            ]
+
         if explicit_backbone:
             bp_clean = (backbone_prefix or "").strip()
-            is_multi_chrom_bundle = len(pan_records) > 1 or (
-                summary_kv.get("chrom_count", "").isdigit()
-                and int(summary_kv["chrom_count"]) > 1
-            )
             for tc in pan_records:
-                if is_multi_chrom_bundle:
-                    rec_rp_tc = summary_kv.get(f"{tc}:ref_path", "").strip()
-                    cand_metas = [
-                        m
-                        for m in gfa_path_metas
-                        if m.seqid == tc
-                        or _strip_w_coord_suffix(m.seqid) == tc
-                        or m.src_path == tc
-                        or m.pan_name == tc
-                        or (rec_rp_tc and m.src_path == rec_rp_tc)
-                    ]
-                    matched_m = _match_gfa_paths_by_backbone_prefix(
-                        cand_metas, bp_clean
-                    )
-                else:
-                    matched_m = _match_gfa_paths_by_backbone_prefix(
-                        gfa_path_metas, bp_clean
-                    )
+                rec_rp_tc = summary_kv.get(f"{tc}:ref_path", "").strip()
+                cand_metas = _cand_gfa_metas_for_chrom(tc, rec_rp_tc)
+                matched_m = _match_gfa_paths_by_backbone_prefix(
+                    cand_metas, bp_clean
+                )
                 if len(matched_m) != 1:
                     _err(
                         "INV1",
@@ -2277,6 +2770,7 @@ def verify_build_outputs(
                     )
                 else:
                     m_ref = matched_m[0]
+                    ref_hap_by_chrom[tc] = m_ref.hap_id
                     rec_rp = summary_kv.get(f"{tc}:ref_path", "").strip() or (
                         summary_kv.get("ref_path", "").strip()
                         if len(pan_records) == 1
@@ -2297,6 +2791,59 @@ def verify_build_outputs(
                             "INV1",
                             f"GFA reference haplotype '{m_ref.hap_id}' matched by --backbone-prefix '{bp_clean}' does not match recorded ref_hap '{rec_rh}' for '{tc}'",
                         )
+        else:
+            for tc in pan_records:
+                rec_rp = summary_kv.get(f"{tc}:ref_path", "").strip() or (
+                    summary_kv.get("ref_path", "").strip()
+                    if not is_multi_chrom_bundle
+                    else ""
+                )
+                rec_rh = summary_kv.get(f"{tc}:ref_hap", "").strip() or (
+                    summary_kv.get("ref_hap", "").strip()
+                    if not is_multi_chrom_bundle
+                    else ""
+                )
+                rec_bp = summary_kv.get(f"{tc}:backbone_prefix", "").strip() or (
+                    summary_kv.get("backbone_prefix", "").strip()
+                    if not is_multi_chrom_bundle
+                    else ""
+                )
+                cand_metas = _cand_gfa_metas_for_chrom(tc, rec_rp)
+                matched_m_auto: list[_GFAPathMeta] = []
+                if rec_rp:
+                    rp_base = _strip_w_coord_suffix(rec_rp)
+                    matched_m_auto = [
+                        m
+                        for m in cand_metas
+                        if m.src_path == rec_rp
+                        or _strip_w_coord_suffix(m.src_path) == rp_base
+                        or m.src_path == f"{tc}::{rec_rp}"
+                    ]
+                if len(matched_m_auto) != 1 and rec_bp:
+                    matched_m_auto = _match_gfa_paths_by_backbone_prefix(
+                        cand_metas, rec_bp
+                    )
+                if len(matched_m_auto) == 1:
+                    gfa_rh = matched_m_auto[0].hap_id
+                    if rec_rh and rec_rh != gfa_rh:
+                        _err(
+                            "INV2",
+                            f"GFA reference haplotype '{gfa_rh}' does not match recorded ref_hap '{rec_rh}' for '{tc}'",
+                        )
+                    ref_hap_by_chrom[tc] = gfa_rh
+                elif rec_rh:
+                    ref_hap_by_chrom[tc] = rec_rh
+
+        if centromere_path.is_file():
+            _, cen_rows_pre = _parse_tsv_file(centromere_path)
+            cen_ref_status_by_key = {
+                (
+                    cr.get("chrom", ""),
+                    cr.get("region_id", ""),
+                    cr.get("hap", ""),
+                ): (cr.get("status", ""), cr.get("ref_status", ""))
+                for cr in cen_rows_pre
+            }
 
         if not is_large_offsets:
             offsets_hdr, offsets_rows = _parse_tsv_file(offsets_path)
@@ -2330,6 +2877,22 @@ def verify_build_outputs(
         _err("INV2", f"inserts.tsv header mismatch: {ins_hdr}")
     if unres_hdr != UNRESOLVED_HEADER:
         _err("UNRES", f"unresolved.tsv header mismatch: {unres_hdr}")
+    valid_chrom_set = set(pan_records.keys())
+    chrom_len_bounds = {
+        c: (len(ref_records[c]), len(pan_records[c]))
+        for c in pan_records
+        if c in ref_records
+    }
+    _verify_sv_genotypes_consistency(
+        sv_rows,
+        gt_hdr,
+        gt_rows,
+        _err,
+        valid_chroms=valid_chrom_set,
+        chrom_bounds=chrom_len_bounds,
+        ref_hap_by_chrom=ref_hap_by_chrom,
+        cen_ref_status_by_key=cen_ref_status_by_key,
+    )
 
     # Compact array representation for chromosome-scale offsets.tsv
     @dataclass
@@ -2428,8 +2991,98 @@ def verify_build_outputs(
             offsets_by_chrom[r["chrom"]].append(r)
 
     ins_by_chrom: dict[str, list[dict[str, str]]] = collections.defaultdict(list)
+    sv_row_by_id: dict[str, Mapping[str, str]] = {
+        ev.get("event_id", ""): ev for ev in sv_rows if ev.get("event_id", "")
+    }
+    ins_piece_bounds_by_eid: dict[str, list[tuple[int, int]]] = (
+        collections.defaultdict(list)
+    )
     for r in ins_rows:
         ins_by_chrom[r["chrom"]].append(r)
+        ins_eid = r.get("event_id", "")
+        sv_ref = sv_row_by_id.get(ins_eid)
+        if sv_ref is None:
+            _err(
+                "INV2",
+                f"inserts.tsv piece '{r.get('piece', '')}' references undeclared event_id '{ins_eid}' not in sv.tsv",
+            )
+            continue
+        sv_ref_type = sv_ref.get("type", "")
+        if sv_ref_type not in ("INS", "CEN_ISLAND"):
+            _err(
+                "INV2",
+                f"inserts.tsv piece '{r.get('piece', '')}' references non-insertion event '{ins_eid}' of type '{sv_ref_type}'",
+            )
+        if r["chrom"] != sv_ref.get("chrom", ""):
+            _err(
+                "INV2",
+                f"inserts.tsv event '{ins_eid}' chrom '{r['chrom']}' != sv.tsv chrom '{sv_ref.get('chrom', '')}'",
+            )
+        try:
+            r_ps = int(r["pan_start"])
+            r_pe = int(r["pan_end"])
+            ev_ps_ref = int(sv_ref["pan_start"])
+            ev_pe_ref = int(sv_ref["pan_end"])
+        except (KeyError, ValueError):
+            pass
+        else:
+            ins_piece_bounds_by_eid[ins_eid].append((r_ps, r_pe))
+            if not (ev_ps_ref <= r_ps < r_pe <= ev_pe_ref):
+                _err(
+                    "INV2",
+                    f"inserts.tsv piece '{r.get('piece', '')}' pan[{r_ps},{r_pe}) outside parent event '{ins_eid}' pan[{ev_ps_ref},{ev_pe_ref})",
+                )
+
+    for ev_chk in sv_rows:
+        ev_chk_id = ev_chk.get("event_id", "")
+        ev_chk_type = ev_chk.get("type", "")
+        if ev_chk_type in ("INS", "CEN_ISLAND"):
+            try:
+                ev_chk_ps = int(ev_chk["pan_start"])
+                ev_chk_pe = int(ev_chk["pan_end"])
+            except (KeyError, ValueError):
+                continue
+            p_bounds = ins_piece_bounds_by_eid.get(ev_chk_id, [])
+            if ev_chk_pe > ev_chk_ps:
+                if not p_bounds:
+                    _err(
+                        "INV2",
+                        f"{ev_chk_id} ({ev_chk_type}) has pan[{ev_chk_ps},{ev_chk_pe}) in sv.tsv but 0 pieces in inserts.tsv",
+                    )
+                else:
+                    min_ps = min(b[0] for b in p_bounds)
+                    max_pe = max(b[1] for b in p_bounds)
+                    if min_ps != ev_chk_ps or max_pe != ev_chk_pe:
+                        _err(
+                            "INV2",
+                            f"{ev_chk_id} ({ev_chk_type}) sv.tsv pan[{ev_chk_ps},{ev_chk_pe}) != inserts.tsv piece span [{min_ps},{max_pe})",
+                        )
+
+    for u_chk in unres_rows:
+        u_eid = u_chk.get("event_id", ".")
+        if u_eid and u_eid != "." and u_eid not in sv_row_by_id:
+            _err(
+                "UNRES",
+                f"unresolved.tsv record '{u_chk.get('record_id', '')}' references undeclared event_id '{u_eid}' not in sv.tsv",
+            )
+
+    off_chroms = (
+        set(compact_offsets_by_chrom.keys())
+        if is_large_offsets
+        else set(offsets_by_chrom.keys())
+    )
+    extra_off_chroms = sorted(off_chroms - valid_chrom_set)
+    if extra_off_chroms:
+        _err(
+            "INV1",
+            f"Unknown chromosome(s) {extra_off_chroms} in offsets.tsv",
+        )
+    extra_ins_chroms = sorted(set(ins_by_chrom.keys()) - valid_chrom_set)
+    if extra_ins_chroms:
+        _err(
+            "INV2",
+            f"Unknown chromosome(s) {extra_ins_chroms} in inserts.tsv",
+        )
 
     # 1. Global Invariant I: Reference Base Preservation
     for ref_chrom, ref_seq in ref_records.items():
@@ -3523,10 +4176,20 @@ def verify_build_outputs(
             supported_evs_by_reg: dict[tuple[str, str], set[str]] = (
                 collections.defaultdict(set)
             )
+            w_bounds_by_src_path: dict[str, tuple[int, int]] = {
+                m.src_path: (m.w_start, m.w_end)
+                for m in gfa_path_metas
+                if m.is_w_line and m.w_start is not None and m.w_end is not None
+            }
 
             for crow in cen_rows:
                 chrom = crow["chrom"]
                 rid = crow["region_id"]
+                if chrom not in valid_chrom_set:
+                    _err(
+                        "CEN",
+                        f"Unknown chromosome '{chrom}' in centromere.tsv ({rid})",
+                    )
                 try:
                     bed_s = int(crow["bed_start"])
                     bed_e = int(crow["bed_end"])
@@ -3547,6 +4210,32 @@ def verify_build_outputs(
                         "CEN",
                         f"Centromere L_ref={l_ref} != ref_end - ref_start ({r_e - r_s}) in {rid}",
                     )
+
+                c_src_path = crow.get("src_path", ".")
+                c_ss_raw = crow.get("src_start", ".")
+                c_se_raw = crow.get("src_end", ".")
+                if c_src_path != "." and c_ss_raw != "." and c_se_raw != ".":
+                    try:
+                        c_ss = int(c_ss_raw)
+                        c_se = int(c_se_raw)
+                    except ValueError as exc:
+                        _err(
+                            "CEN",
+                            f"Invalid src_start/src_end integer in centromere.tsv ({rid}, hap={crow.get('hap', '.')}): {exc}",
+                        )
+                    else:
+                        if c_ss > c_se:
+                            _err(
+                                "CEN",
+                                f"Invalid centromere src coords src_start={c_ss} > src_end={c_se} in {rid} hap {crow.get('hap', '.')}",
+                            )
+                        elif c_src_path in w_bounds_by_src_path:
+                            w_s, w_e = w_bounds_by_src_path[c_src_path]
+                            if not (w_s <= c_ss <= c_se <= w_e):
+                                _err(
+                                    "CEN",
+                                    f"Centromere src[{c_ss},{c_se}) outside W-walk bounds [{w_s},{w_e}) for '{c_src_path}' in {rid} hap {crow.get('hap', '.')}",
+                                )
 
                 rkey = (chrom, rid)
                 if rkey in regions_seen:

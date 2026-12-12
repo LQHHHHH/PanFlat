@@ -168,6 +168,8 @@ def write_build_outputs(
     summary_metrics.setdefault("max_copy", config.max_copy)
     summary_metrics.setdefault("cluster_id", config.cluster_id)
     summary_metrics.setdefault("cluster_win_id", config.cluster_win_id)
+    if config.cluster_cov is not None:
+        summary_metrics.setdefault("cluster_cov", config.cluster_cov)
     summary_metrics.setdefault("sec_backbone", config.sec_backbone)
     summary_metrics.setdefault("repeat_guard", config.repeat_guard)
     summary_metrics.setdefault(

@@ -1537,8 +1537,15 @@ def test_f13_04_cnv_below_min_sv_len_not_called(tmp_path: Path) -> None:
 
 
 def test_f13_05_inconsistent_periods_do_not_emit_cnv(tmp_path: Path) -> None:
-    """F13: When B(a,b) and branch have different non-equivalent periods, no CNV is emitted."""
-    b = SyntheticInputBuilder(tmp_path)
+    """
+    F13 (Step 2 graph-path tandem decomposition):
+    1. Side-by-side tandem arrays `u1^3 u2^2 -> u1^2 u2^3` decompose into two
+       locus-specific CNVs (`u1+: 3->2` at `[200, 380)` and `u2+: 2->3` at `[380, 500)`)
+       with single-consumption (`0 DEL`, `0 INS`).
+    2. Disjoint non-equivalent periods (`u1^3 -> u2^2` with `u2` elsewhere on Ref)
+       emit `0 CNV`.
+    """
+    b = SyntheticInputBuilder(tmp_path / "dual_arrays")
     s1 = make_complex_seq(200, seed=1341)
     su1 = make_complex_seq(60, seed=1342)
     su2 = make_complex_seq(60, seed=1343)
@@ -1552,7 +1559,29 @@ def test_f13_05_inconsistent_periods_do_not_emit_cnv(tmp_path: Path) -> None:
     _, bundle = run_build(inputs)
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
-    assert len(_find_sv(bundle, "CNV")) == 0
+    cnvs = sorted(_find_sv(bundle, "CNV"), key=lambda r: int(r["ref_start"]))
+    assert len(cnvs) == 2
+    assert (int(cnvs[0]["ref_start"]), int(cnvs[0]["ref_end"])) == (200, 380)
+    assert "unit=u1+,k_ref=3,k_alt=2" in str(cnvs[0]["alleles"])
+    assert bundle.genotypes[cnvs[0]["event_id"]] == {"Ref#1": "3", "Alt1#1": "2"}
+    assert (int(cnvs[1]["ref_start"]), int(cnvs[1]["ref_end"])) == (380, 500)
+    assert "unit=u2+,k_ref=2,k_alt=3" in str(cnvs[1]["alleles"])
+    assert bundle.genotypes[cnvs[1]["event_id"]] == {"Ref#1": "2", "Alt1#1": "3"}
+    assert _find_sv(bundle, "DEL") == []
+    assert _find_sv(bundle, "INS") == []
+
+    # Disjoint non-equivalent periods: B(a,b) = u1^3 vs branch = u2^2 -> 0 CNV
+    b_dis = SyntheticInputBuilder(tmp_path / "disjoint_periods")
+    s3 = make_complex_seq(200, seed=1345)
+    for nid, seq in [("n1", s1), ("u1", su1), ("n2", s2), ("u2", su2), ("n3", s3)]:
+        b_dis.add_node(nid, seq)
+    b_dis.set_ref_path("Ref#1#Chr01", ["n1+", "u1+", "u1+", "u1+", "n2+", "u2+", "n3+"])
+    b_dis.add_path("Alt1#1#Chr01", ["n1+", "u2+", "u2+", "n2+", "u2+", "n3+"])
+    in_dis = b_dis.write("f13_05_disjoint")
+    _, bun_dis = run_build(in_dis)
+    assert bun_dis is not None
+    assert_all_global_invariants(bun_dis, in_dis.gfa_path, in_dis.ref_fa_path)
+    assert _find_sv(bun_dis, "CNV") == []
 
 
 # ===========================================================================

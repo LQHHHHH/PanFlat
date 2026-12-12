@@ -1673,6 +1673,7 @@ def test_real_candidate_merging_into_nonempty_backbone_rep0(tmp_path: Path) -> N
 
     assert res.pan_seq == s1 + s_mid + s2
     assert len([e for e in res.sv_events if e.event_type == "INS"]) == 0
+    assert len([e for e in res.sv_events if e.event_type == "DEL"]) == 0
 
 
 def test_representative_ordering_tie_breakers_support_length_token_hap(

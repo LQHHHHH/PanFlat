@@ -377,6 +377,10 @@ def validate_build_config(config: BuildConfig) -> None:
         raise CLIArgumentError(
             f"--cluster-win-id must be in (0.0, 1.0], got {config.cluster_win_id}"
         )
+    if config.cluster_cov is not None and not (0.0 < config.cluster_cov <= 1.0):
+        raise CLIArgumentError(
+            f"--cluster-cov must be in (0.0, 1.0], got {config.cluster_cov}"
+        )
     if config.sec_backbone not in ("support", "longest"):
         raise CLIArgumentError(
             f"--sec-backbone must be 'support' or 'longest', got '{config.sec_backbone}'"
