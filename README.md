@@ -1,5 +1,7 @@
 # PanFlat v1
 
+For local SV solver changes, read the [algorithm and review specification](docs/PANFLAT_SV_SPEC.md) and [implementation plan](docs/superpowers/plans/2026-12-12-panflat-sv-equivalence.md). The [seven acceptance cases](tests/acceptance/sv_fallback_contract.py) run separately with `python -m pytest -q tests/acceptance/sv_fallback_contract.py`. Four expose known discrepancies at `31f1fa3`.
+
 **PanFlat v1** is a chromosome-by-chromosome PGGB pangenome graph linearizer (`panflat build`, `panflat verify`, `panflat merge`) written in Python ≥ 3.10. Using a reference path as its backbone, PanFlat merges ≥ 50 bp non-reference sequences in-situ via **Path-Relative Recursive Linearization**, augmented with:
 
 - **Universal Repeat-Guard (`--repeat-guard on|off`)**: Screens raw normal-region source candidates ≥ 500 bp using canonical 15-mer singleton ratios in 1000 bp / 500 bp sliding windows (`singleton_ratio < 0.30`), masking repetitive intervals to `unresolved.tsv` (`REPEAT_LIKE`) while preserving unmasked residuals ≥ `min-sv-len` with exact partial-node source provenance.
