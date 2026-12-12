@@ -17,7 +17,12 @@ def solve(ref, query, dag=False):
         ref_step_ranges=[(80 * i, 80 * (i + 1)) for i in range(len(ref) + 2)],
     )
     rs, qs = [tuple(Step(c, "+") for c in s) for s in (ref, query)]
-    cfg = ShadowSolverConfig(max_enumerated_optimal_paths=256)
+    cfg = ShadowSolverConfig(
+        dag_max_state_cells=25_000,
+        dag_max_edges=150_000,
+        dag_max_steps_per_side=200,
+        max_enumerated_optimal_paths=10_000,
+    ) if dag else ShadowSolverConfig(max_enumerated_optimal_paths=256)
     if dag:
         result = solve_window_dag(
             WindowProblem(rs, qs, nodes, ref_rank_offset=1, ref_bp_offset=80), cfg
@@ -82,3 +87,46 @@ def test_multinode_arrays_retain_deleted_separator(unit):
     cnvs, dels, ambiguous = solve(ref, alt)
     start = 80 * (1 + 5 * len(unit))
     assert (cnvs, dels, ambiguous) == ((), ((start, start + 80),), ())
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("left,right", [(5, 46), (3, 48)])
+def test_composite_asymmetric_expansion_and_mirrors(left, right, mirror):
+    l_cnt, r_cnt = (right, left) if mirror else (left, right)
+    ref = "AB" * l_cnt + "D" + "AB" * r_cnt
+    alt = "AB" * (left + right + 1)
+    assert solve(ref, alt) == solve(ref, alt, dag=True)
+
+
+@pytest.mark.parametrize("alt_total", [49, 51])
+def test_composite_equal_length_arrays_tie(alt_total):
+    ref = "AB" * 25 + "D" + "AB" * 25
+    alt = "AB" * alt_total
+    cnvs, dels, ambiguous = solve(ref, alt)
+    assert cnvs == ()
+    assert dels == ((4080, 4160),)
+    assert ambiguous == ((1, 51), (52, 102))
+    assert (cnvs, dels, ambiguous) == solve(ref, alt, dag=True)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("alt_total", [50, 51, 53, 54])
+def test_composite_net_copy_variants(alt_total, mirror):
+    l_cnt, r_cnt = (46, 5) if mirror else (5, 46)
+    ref = "AB" * l_cnt + "D" + "AB" * r_cnt
+    alt = "AB" * alt_total
+    assert solve(ref, alt) == solve(ref, alt, dag=True)
+
+
+@pytest.mark.parametrize(
+    "ref,alt",
+    [
+        ("AB" + "D" + "AB" * 46, "AB" * 48),
+        ("AB" + "D" + "AB" * 46, "BA" * 48),
+        ("BA" + "D" + "AB" * 46, "BA" * 48),
+        ("AB" * 3 + "E" + "AB" * 4 + "F" + "AB" * 5, "AB" * 13),
+        ("ABCBABCB", "BCBABCB"),
+    ],
+)
+def test_composite_phase_and_multi_spacer_match_dag(ref, alt):
+    assert solve(ref, alt) == solve(ref, alt, dag=True)

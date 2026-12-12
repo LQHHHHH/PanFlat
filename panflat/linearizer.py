@@ -4284,6 +4284,14 @@ class _Stage4ForkContext:
     target_node_lens: np.ndarray | None
 
 
+@dataclass(slots=True)
+class _PhysicalRunGroup:
+    span_start: int
+    span_end: int
+    period: int
+    phases: list[tuple[int, int, int, tuple[tuple[str, str], ...]]]
+
+
 @dataclass(frozen=True, slots=True)
 class _SolvedContigWindow:
     anc_l: int
@@ -4516,24 +4524,59 @@ def _solve_window_fallback_on_slices(
                     canonical_rotation(raw),
                 )
 
-    b_k2_runs = list(_enumerate_maximal_k2_runs(b_toks, b_runs))
-    q_k2_runs = list(_enumerate_maximal_k2_runs(q_toks, q_runs))
+    b_groups_by_can: dict[Unit, list[_PhysicalRunGroup]] = collections.defaultdict(list)
+    q_groups_by_can: dict[Unit, list[_PhysicalRunGroup]] = collections.defaultdict(list)
+    b_k2_runs: list[Run] = []
+    q_k2_runs: list[Run] = []
+    q_seen_occ: set[tuple[int, int, Unit]] = set()
 
-    b_occs_by_can: dict[
-        tuple[tuple[str, str], ...],
-        list[tuple[int, int, int, tuple[tuple[str, str], ...]]],
-    ] = collections.defaultdict(list)
-    q_occs_by_can: dict[
-        tuple[tuple[str, str], ...],
-        list[tuple[int, int, int, tuple[tuple[str, str], ...]]],
-    ] = collections.defaultdict(list)
-    q_seen_occ: set[tuple[int, int, tuple[tuple[str, str], ...]]] = set()
+    for left, right, period in b_runs:
+        phase_count = (
+            1 if single_phase else min(period, right - left - 2 * period + 1)
+        )
+        phases_b: list[tuple[int, int, int, Unit]] = []
+        can_u_b: Unit | None = None
+        for start in range(left, left + phase_count):
+            copies = (right - start) // period
+            raw = tuple(b_toks[start : start + period])
+            if can_u_b is None:
+                can_u_b = canonical_rotation(raw)
+            phases_b.append((start, start + copies * period, copies, raw))
+            b_k2_runs.append((start, start + copies * period, copies, raw, can_u_b))
+        if can_u_b is not None and phases_b:
+            b_groups_by_can[can_u_b].append(
+                _PhysicalRunGroup(
+                    span_start=left,
+                    span_end=right,
+                    period=period,
+                    phases=phases_b,
+                )
+            )
 
-    for s_i, e_i, k_i, raw_u, can_u in b_k2_runs:
-        b_occs_by_can[can_u].append((s_i, e_i, k_i, raw_u))
-    for s_j, e_j, k_j, raw_u, can_u in q_k2_runs:
-        q_seen_occ.add((s_j, e_j, raw_u))
-        q_occs_by_can[can_u].append((s_j, e_j, k_j, raw_u))
+    for left, right, period in q_runs:
+        phase_count = (
+            1 if single_phase else min(period, right - left - 2 * period + 1)
+        )
+        phases_q: list[tuple[int, int, int, Unit]] = []
+        can_u_q: Unit | None = None
+        for start in range(left, left + phase_count):
+            copies = (right - start) // period
+            raw = tuple(q_toks[start : start + period])
+            if can_u_q is None:
+                can_u_q = canonical_rotation(raw)
+            occ_q = (start, start + copies * period, copies, raw)
+            phases_q.append(occ_q)
+            q_seen_occ.add((start, start + copies * period, raw))
+            q_k2_runs.append((start, start + copies * period, copies, raw, can_u_q))
+        if can_u_q is not None and phases_q:
+            q_groups_by_can[can_u_q].append(
+                _PhysicalRunGroup(
+                    span_start=left,
+                    span_end=right,
+                    period=period,
+                    phases=phases_q,
+                )
+            )
 
     # For a one-copy match the phase must be identical. Index starts
     # once rather than scanning both slices for each distinct rotation.
@@ -4555,12 +4598,39 @@ def _solve_window_fallback_on_slices(
                     continue
                 yield start, end, raw, unit
 
+    def _attach_single_copy(
+        groups: list[_PhysicalRunGroup],
+        start: int,
+        end: int,
+        raw: Unit,
+    ) -> None:
+        period = len(raw)
+        occ = (start, end, 1, raw)
+        for grp in groups:
+            if (
+                grp.period == period
+                and grp.span_start <= start
+                and end <= grp.span_end
+            ):
+                if occ not in grp.phases:
+                    grp.phases.append(occ)
+                return
+        groups.append(
+            _PhysicalRunGroup(
+                span_start=start,
+                span_end=end,
+                period=period,
+                phases=[occ],
+            )
+        )
+
     if not single_phase:
         for start, end, raw, unit in _single_copies(b_toks, q_k2_runs):
-            b_occs_by_can[unit].append((start, end, 1, raw))
+            _attach_single_copy(b_groups_by_can[unit], start, end, raw)
         for start, end, raw, unit in _single_copies(q_toks, b_k2_runs):
-            q_seen_occ.add((start, end, raw))
-            q_occs_by_can[unit].append((start, end, 1, raw))
+            if (start, end, raw) not in q_seen_occ:
+                q_seen_occ.add((start, end, raw))
+                _attach_single_copy(q_groups_by_can[unit], start, end, raw)
 
     # Split a query run at copy boundaries supported by reference loci.  Include
     # contiguous sums for internal loci and shifts for the net copy difference;
@@ -4569,51 +4639,180 @@ def _solve_window_fallback_on_slices(
     generation_budget = 65_536
     split_generation_unknown: set[tuple[tuple[str, str], ...]] = set()
 
-    def _disjoint_count(occurrences: Sequence[tuple[int, int, int, Unit]]) -> int:
+    def _disjoint_groups(
+        groups: Sequence[_PhysicalRunGroup],
+    ) -> list[_PhysicalRunGroup]:
         end = -1
-        count = 0
-        for start, stop, *_ in sorted(occurrences, key=lambda x: x[1]):
-            if start >= end:
-                count += 1
-                end = stop
-        return count
+        picked: list[_PhysicalRunGroup] = []
+        for grp in sorted(groups, key=lambda g: (g.span_end, g.span_start)):
+            if grp.span_start >= end:
+                picked.append(grp)
+                end = grp.span_end
+        return picked
 
-    for can_u, b_list in b_occs_by_can.items():
-        query_runs = q_occs_by_can.get(can_u)
-        if len(b_list) < 2 or not query_runs:
+    def _slice_has_unit_nid_outside(
+        steps_seq: Sequence[Step],
+        toks_seq: Sequence[tuple[str, str] | None],
+        unit_nids: set[str],
+        covered_spans: Sequence[tuple[int, int]],
+    ) -> bool:
+        for idx, tok in enumerate(toks_seq):
+            if any(lo <= idx < hi for lo, hi in covered_spans):
+                continue
+            nid = tok[0] if tok is not None else steps_seq[idx].node_id
+            if nid in unit_nids:
+                return True
+        return False
+
+    b_occs_by_can: dict[
+        Unit, list[tuple[int, int, int, Unit]]
+    ] = {}
+    q_occs_by_can: dict[
+        Unit, list[tuple[int, int, int, Unit]]
+    ] = {}
+    for can_u, b_groups in b_groups_by_can.items():
+        b_sorted = sorted(b_groups, key=lambda g: (g.span_start, g.span_end))
+        q_groups = q_groups_by_can.get(can_u)
+        if not q_groups:
+            b_occs_by_can[can_u] = [ph for grp in b_sorted for ph in grp.phases]
             continue
-        # Overlapping rotations alone do not create a second locus.
-        b_loci = _disjoint_count(b_list)
+        q_sorted = sorted(q_groups, key=lambda g: (g.span_start, g.span_end))
+
+        p_l = len(can_u)
+        unit_nids = {nid for nid, _ in can_u}
+        # Aligned clean-boundary phase dominance: when every occurrence of
+        # `unit_nids` in both B and Q lies in mutually disjoint full-step runs
+        # of exact period multiple and identical starting rotation `raw0`, any
+        # rotated interior phase leaves matching prefixes/suffixes inside the
+        # same run and is dominated by `raw0` (or equivalent STEP_MATCHes).
+        all_aligned_single_phase = False
+        if p_l >= 2:
+            b_disjoint_ok = all(
+                b_sorted[i].span_end <= b_sorted[i + 1].span_start
+                for i in range(len(b_sorted) - 1)
+            )
+            q_disjoint_ok = all(
+                q_sorted[i].span_end <= q_sorted[i + 1].span_start
+                for i in range(len(q_sorted) - 1)
+            )
+            if (
+                b_disjoint_ok
+                and q_disjoint_ok
+                and all((g.span_end - g.span_start) % p_l == 0 for g in b_sorted)
+                and all((g.span_end - g.span_start) % p_l == 0 for g in q_sorted)
+            ):
+                raw0 = tuple(
+                    b_toks[b_sorted[0].span_start : b_sorted[0].span_start + p_l]
+                )
+                if (
+                    all(
+                        tuple(b_toks[g.span_start : g.span_start + p_l]) == raw0
+                        for g in b_sorted
+                    )
+                    and all(
+                        tuple(q_toks[g.span_start : g.span_start + p_l]) == raw0
+                        for g in q_sorted
+                    )
+                    and not _slice_has_unit_nid_outside(
+                        r_slice,
+                        b_toks,
+                        unit_nids,
+                        [(g.span_start, g.span_end) for g in b_sorted],
+                    )
+                    and not _slice_has_unit_nid_outside(
+                        b_slice,
+                        q_toks,
+                        unit_nids,
+                        [(g.span_start, g.span_end) for g in q_sorted],
+                    )
+                ):
+                    all_aligned_single_phase = True
+                    for g in b_sorted:
+                        g.phases = [ph for ph in g.phases if ph[0] == g.span_start]
+                    for g in q_sorted:
+                        g.phases = [ph for ph in g.phases if ph[0] == g.span_start]
+
+        b_list = [ph for grp in b_sorted for ph in grp.phases]
+        b_occs_by_can[can_u] = b_list
+        q_list = [ph for grp in q_sorted for ph in grp.phases]
+        q_occs_by_can[can_u] = q_list
+
+        b_disjoint = _disjoint_groups(b_sorted)
+        b_loci = len(b_disjoint)
         if b_loci < 2:
             continue
-        if len(b_list) ** 2 * len(query_runs) > max_unit_pairs:
+        if len(b_list) ** 2 * len(q_list) > max_unit_pairs:
             split_generation_unknown.add(can_u)
             continue
-        allow_internal = b_loci - _disjoint_count(query_runs) >= 2
-        counts = [x[2] for x in sorted(b_list)]
-        total = sum(counts)
-        p_l = len(can_u)
-        extra_q = []
-        for s_j, e_j, k_j, raw_q_u in query_runs:
+
+        is_clean_2to1 = False
+        if (
+            len(b_sorted) == 2
+            and len(q_sorted) == 1
+            and b_sorted[0].span_end <= b_sorted[1].span_start
+            and (b_sorted[0].span_end - b_sorted[0].span_start) % p_l == 0
+            and (b_sorted[1].span_end - b_sorted[1].span_start) % p_l == 0
+            and (q_sorted[0].span_end - q_sorted[0].span_start) % p_l == 0
+        ):
+            bg0, bg1 = b_sorted
+            qg0 = q_sorted[0]
+            if all_aligned_single_phase or (
+                not _slice_has_unit_nid_outside(
+                    r_slice,
+                    b_toks,
+                    unit_nids,
+                    ((bg0.span_start, bg0.span_end), (bg1.span_start, bg1.span_end)),
+                )
+                and not _slice_has_unit_nid_outside(
+                    b_slice,
+                    q_toks,
+                    unit_nids,
+                    ((qg0.span_start, qg0.span_end),),
+                )
+            ):
+                is_clean_2to1 = True
+
+        q_disjoint = _disjoint_groups(q_sorted)
+        q_loci = len(q_disjoint)
+        allow_internal = False if is_clean_2to1 else (b_loci - q_loci >= 2)
+
+        if is_clean_2to1:
+            a_counts = {ph[2] for ph in b_sorted[0].phases}
+            b_counts = {ph[2] for ph in b_sorted[1].phases}
+        else:
+            counts = [max(ph[2] for ph in grp.phases) for grp in b_disjoint]
+            min_counts = [min(ph[2] for ph in grp.phases) for grp in b_disjoint]
+            total_max = sum(counts)
+            total_min = sum(min_counts)
+            total_q = sum(max(ph[2] for ph in grp.phases) for grp in q_disjoint)
+
+        extra_q: list[tuple[int, int, int, Unit]] = []
+        for s_j, e_j, k_j, raw_q_u in q_list:
             if k_j < 2:
                 continue
-            if len(counts) == 2 and len(query_runs) == 1:
-                # For a split at x, retained copies are min(a,x) +
-                # min(b,k-x). CNV membership changes at a and k-b.
-                # Between these breakpoints every score term is affine.
-                # Both ends of each piece witness all possible ties.
+            if is_clean_2to1:
+                # For clean disjoint 2->1 splits (`x` left, `k_j - x` right), every
+                # score term and CNV/threshold boundary is piecewise linear between
+                # `{0, 1, 2, a_cnts, k_j - b_cnts, k_j - 2, k_j - 1, k_j}` and +-1
+                # neighbors; internal segments are impossible because no non-unit
+                # separator exists inside the single query run.
+                pivots = (
+                    {0, 1, 2, k_j - 2, k_j - 1, k_j}
+                    | a_counts
+                    | {k_j - bc for bc in b_counts}
+                )
                 boundaries = {0, k_j}
-                for pivot in (0, counts[0], k_j - counts[1], k_j):
+                for pivot in pivots:
                     boundaries.update(
                         x for x in (pivot - 1, pivot, pivot + 1) if 0 < x < k_j
                     )
             else:
-                delta = k_j - total
-                # Enumerate short runs outright. For long runs bound the
-                # work on reference-supported cuts before allocating slices.
+                q_other = max(0, total_q - k_j)
+                lo_shift = min(0, k_j - total_max) - q_other
+                hi_shift = max(0, k_j + q_other - total_min)
                 if k_j <= 2 * len(counts) + 2:
                     boundaries = set(range(k_j + 1))
-                elif (abs(delta) + 1) * len(counts) ** 2 > max_unit_pairs:
+                elif (hi_shift - lo_shift + 1) * len(counts) ** 2 > max_unit_pairs:
                     split_generation_unknown.add(can_u)
                     break
                 else:
@@ -4622,7 +4821,7 @@ def _solve_window_fallback_on_slices(
                         subtotal = 0
                         for count in counts[a:]:
                             subtotal += count
-                            for shift in range(min(0, delta), max(0, delta) + 1):
+                            for shift in range(lo_shift, hi_shift + 1):
                                 value = subtotal + shift
                                 if 0 < value < k_j:
                                     boundaries.update((value, k_j - value))
@@ -4633,7 +4832,7 @@ def _solve_window_fallback_on_slices(
                 if allow_internal
                 else 2 * (n_points - 2)
             )
-            if (pairs + len(extra_q) + len(query_runs)) * len(b_list) > max_unit_pairs:
+            if (pairs + len(extra_q) + len(q_list)) * len(b_list) > max_unit_pairs:
                 split_generation_unknown.add(can_u)
                 break
             for idx, left in enumerate(points[:-1]):
@@ -4646,7 +4845,7 @@ def _solve_window_fallback_on_slices(
                         q_seen_occ.add((qs, qe, raw_q_u))
                         extra_q.append((qs, qe, right - left, raw_q_u))
         if can_u not in split_generation_unknown:
-            query_runs.extend(extra_q)
+            q_list.extend(extra_q)
 
     # Macro-edge tuple:
     # (i1, i2, j1, j2, kind["SV_CNV"|"SUB_CNV"|"EQUAL"|"STEP"], can_u, u_bp, k_ref, k_alt, base_sc_4)
@@ -4721,42 +4920,48 @@ def _solve_window_fallback_on_slices(
             b_has_left = first_b_u < i1
             b_has_right = last_b_u >= i2
             for j1, j2, k_alt, raw_q in q_list:
-                if k_ref == 1 and k_alt == 1:
-                    if len(can_u) == 1 and raw_b == raw_q and len(b_list) >= 2:
-                        multi_locus_single_step_pairs.add((i1, j1))
+                if k_ref == k_alt:
+                    if raw_b != raw_q:
+                        # Equal-copy rotated arrays have two phase-aligned overlaps.
+                        # Their exact steps still compete with CNV edges elsewhere.
+                        shift = _find_rotation_shift(raw_b, raw_q)
+                        if shift > 0:
+                            for r_off, q_off in ((shift, 0), (0, len(raw_b) - shift)):
+                                length = i2 - i1 - max(r_off, q_off)
+                                if length > 0:
+                                    r_start, q_start = i1 + r_off, j1 + q_off
+                                    step_overlaps.add(
+                                        (r_start, r_start + length, q_start, q_start + length)
+                                    )
+                        continue
+                    # Equal-copy same-phase matches represent STEP_MATCH chains and are
+                    # never subject to TANDEM_CNV unorphaned-flank pruning.
+                    if k_ref == 1 and len(can_u) == 1:
+                        if len(b_list) >= 2:
+                            multi_locus_single_step_pairs.add((i1, j1))
+                        continue
+                    e_kind: Literal["SV_CNV", "SUB_CNV", "EQUAL", "STEP"] = "EQUAL"
+                    sc4 = (2 * k_ref * u_bp, k_ref * u_bp, 0, 0)
+                    if i2 - i1 == j2 - j1 and (i2 - i1) <= 256:
+                        for d_off in range(i2 - i1):
+                            eq_diag_cells.add((i1 + d_off, j1 + d_off))
+                    macro_edges.append(
+                        (i1, i2, j1, j2, e_kind, can_u, u_bp, k_ref, k_alt, sc4)
+                    )
                     continue
                 if max(k_ref, k_alt) < 2:
                     continue
-                if k_ref == k_alt and raw_b != raw_q:
-                    # Equal-copy rotated arrays have two phase-aligned overlaps.
-                    # Their exact steps still compete with CNV edges elsewhere.
-                    shift = _find_rotation_shift(raw_b, raw_q)
-                    if shift > 0:
-                        for r_off, q_off in ((shift, 0), (0, len(raw_b) - shift)):
-                            length = i2 - i1 - max(r_off, q_off)
-                            r_start, q_start = i1 + r_off, j1 + q_off
-                            step_overlaps.add(
-                                (r_start, r_start + length, q_start, q_start + length)
-                            )
-                    continue
-                # Unified phase eligibility across SV_CNV, SUB_CNV, and EQUAL
+                # Unified phase eligibility across TANDEM_CNV edges
                 if min(k_ref, k_alt) == 1 and raw_b != raw_q:
                     continue
                 if not b_has_left and first_q_u < j1:
                     continue
                 if not b_has_right and last_q_u >= j2:
                     continue
-                if k_ref == k_alt:
-                    e_kind: Literal["SV_CNV", "SUB_CNV", "EQUAL", "STEP"] = "EQUAL"
-                    sc4 = (2 * k_ref * u_bp, k_ref * u_bp, 0, 0)
-                    if i2 - i1 == j2 - j1 and (i2 - i1) <= 256:
-                        for d_off in range(i2 - i1):
-                            eq_diag_cells.add((i1 + d_off, j1 + d_off))
-                else:
-                    is_sv = abs(k_alt - k_ref) * u_bp >= config.min_sv_len
-                    e_kind = "SV_CNV" if is_sv else "SUB_CNV"
-                    tot_bp = (k_ref + k_alt) * u_bp
-                    sc4 = (tot_bp, min(k_ref, k_alt) * u_bp, tot_bp, -1)
+                is_sv = abs(k_alt - k_ref) * u_bp >= config.min_sv_len
+                e_kind = "SV_CNV" if is_sv else "SUB_CNV"
+                tot_bp = (k_ref + k_alt) * u_bp
+                sc4 = (tot_bp, min(k_ref, k_alt) * u_bp, tot_bp, -1)
                 macro_edges.append(
                     (i1, i2, j1, j2, e_kind, can_u, u_bp, k_ref, k_alt, sc4)
                 )
@@ -4872,7 +5077,11 @@ def _solve_window_fallback_on_slices(
     def _ensure_win_seqs() -> tuple[str, str]:
         nonlocal b_seq_up_win, br_seq_up_win
         if b_seq_up_win is None:
-            b_seq_up_win = graph.ref_seq[ref_s_w:ref_e_w].upper()
+            ref_seq_attr = getattr(graph, "ref_seq", None)
+            if ref_seq_attr is not None:
+                b_seq_up_win = ref_seq_attr[ref_s_w:ref_e_w].upper()
+            else:
+                b_seq_up_win = spell_steps(r_slice, graph.nodes).upper()
         if br_seq_up_win is None:
             br_seq_up_win = spell_steps(b_slice, graph.nodes).upper()
         return b_seq_up_win, br_seq_up_win
@@ -5355,6 +5564,11 @@ def _solve_window_fallback_on_slices(
         )
         if not has_step_tie:
             sv_loss_ivs.extend(loss_f)
+            if unm_nids_c and eq_set:
+                eq_set = {
+                    es for es in eq_set
+                    if all(nid not in unm_nids_c for nid, _ in es[2])
+                }
             return (
                 c_map,
                 tuple(dels_f),
@@ -5399,6 +5613,11 @@ def _solve_window_fallback_on_slices(
                 common_set.difference_update(ov_common - sp_dels_set)
 
         common_d = tuple(sorted(common_set))
+        if unm_nids_c and eq_set:
+            eq_set = {
+                es for es in eq_set
+                if all(nid not in unm_nids_c for nid, _ in es[2])
+            }
         return (
             c_map,
             common_d,

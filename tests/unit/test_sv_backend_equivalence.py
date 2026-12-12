@@ -471,3 +471,51 @@ def test_comparator_passes_on_small_controls() -> None:
             ref_bp_offset=80,
         )
         compare_window(prob, cfg, check_fallback=False, check_score=False, label=label)
+
+
+@pytest.mark.parametrize(
+    "label,ref_s,alt_s",
+    [
+        ("composite-limit", "AB" * 5 + "D" + "AB" * 46, "AB" * 52),
+        ("composite-limit-mirror", "AB" * 46 + "D" + "AB" * 5, "AB" * 52),
+        ("regression", "AB" * 3 + "D" + "AB" * 48, "AB" * 52),
+        ("regression-mirror", "AB" * 48 + "D" + "AB" * 3, "AB" * 52),
+        ("equal-25-plus1", "AB" * 25 + "D" + "AB" * 25, "AB" * 51),
+        ("equal-25-minus1", "AB" * 25 + "D" + "AB" * 25, "AB" * 49),
+        ("delta-0", "AB" * 5 + "D" + "AB" * 46, "AB" * 51),
+        ("delta-minus1", "AB" * 5 + "D" + "AB" * 46, "AB" * 50),
+        ("delta-minus1-mirror", "AB" * 46 + "D" + "AB" * 5, "AB" * 50),
+        ("delta-plus2", "AB" * 5 + "D" + "AB" * 46, "AB" * 53),
+        ("delta-plus3", "AB" * 5 + "D" + "AB" * 46, "AB" * 54),
+        ("single-phase-match", "AB" + "D" + "AB" * 46, "AB" * 48),
+        ("single-phase-mismatch", "AB" + "D" + "AB" * 46, "BA" * 48),
+        ("single-phase-rotated", "BA" + "D" + "AB" * 46, "BA" * 48),
+    ],
+)
+def test_composite_phase_and_split_equivalence(
+    label: str, ref_s: str, alt_s: str
+) -> None:
+    nodes = _contract_nodes()
+    relaxed_dag_cfg = ShadowSolverConfig(
+        dag_max_state_cells=25_000,
+        dag_max_edges=150_000,
+        max_enumerated_optimal_paths=10_000,
+        dag_max_steps_per_side=200,
+        max_homolog_align_calls=10_000,
+        max_homolog_pair_checks=5_000_000,
+    )
+    prob = WindowProblem(
+        ref_steps=make_steps(ref_s),
+        branch_steps=make_steps(alt_s),
+        nodes=nodes,
+        ref_rank_offset=1,
+        ref_bp_offset=80,
+    )
+    compare_window(
+        prob,
+        ShadowSolverConfig(),
+        dag_cfg=relaxed_dag_cfg,
+        check_fallback=True,
+        check_score=False,
+        label=label,
+    )
