@@ -208,6 +208,12 @@ def compare_window(
     fb = None
     if check_fallback:
         fb = _run_forced_fallback(prob, cfg)
+        assert getattr(fb, "solve_status", None) == "complete", label
+        assert getattr(fb, "fallback_stop_reasons", None) == (), label
+        assert getattr(fb, "unknown_ref_rank_spans", None) == (), label
+        assert getattr(fb, "unknown_query_rank_spans", None) == (), label
+        assert getattr(fb, "unknown_ref_bp_ivs", None) == (), label
+        assert getattr(fb, "del_consensus_suspended", None) is False, label
         assert_backend_results_equal(
             dag, fb, check_score=check_score, label=f"{label}:fb_vs_dag"
         )

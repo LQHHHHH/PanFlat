@@ -4330,6 +4330,12 @@ class _SolvedContigWindow:
     n_optimal_paths: int = 0
     replay_verified: bool = False
     single_consumption_verified: bool = False
+    solve_status: Literal["complete", "partial", "unresolved"] = "complete"
+    fallback_stop_reasons: tuple[str, ...] = ()
+    unknown_ref_bp_ivs: tuple[tuple[int, int], ...] = ()
+    unknown_ref_rank_spans: tuple[tuple[int, int], ...] = ()
+    unknown_query_rank_spans: tuple[tuple[int, int], ...] = ()
+    del_consensus_suspended: bool = False
 
 
 @dataclass(slots=True)
@@ -4551,6 +4557,72 @@ def _solve_window_fallback_core(
                 for x in np.unique(np.abs(steps_seq._codes)).tolist()
             }
         return {st.node_id for st in steps_seq}
+
+    def _merge_rank_spans(
+        spans: Iterable[tuple[int, int]],
+    ) -> tuple[tuple[int, int], ...]:
+        pos_ivs: list[tuple[int, int]] = []
+        pts: set[int] = set()
+        for s0, e0 in spans:
+            if e0 > s0:
+                pos_ivs.append((s0, e0))
+            elif e0 == s0:
+                pts.add(s0)
+        merged: list[tuple[int, int]] = list(merge_intervals(pos_ivs)) if pos_ivs else []
+        for pt in sorted(pts):
+            if not any(lo < pt < hi for lo, hi in merged):
+                merged.append((pt, pt))
+        merged.sort()
+        return tuple(merged)
+
+    def _rank_span_overlaps(
+        lo: int,
+        hi: int,
+        unk_spans: Sequence[tuple[int, int]],
+    ) -> bool:
+        if hi <= lo:
+            return any(u_lo <= lo <= u_hi for u_lo, u_hi in unk_spans)
+        return any(
+            max(u_lo, lo) < min(u_hi, hi) or (u_lo == u_hi and lo < u_lo < hi)
+            for u_lo, u_hi in unk_spans
+        )
+
+    def _rank_spans_to_bp_ivs(
+        unk_spans: Sequence[tuple[int, int]],
+    ) -> tuple[tuple[int, int], ...]:
+        raw_bp: list[tuple[int, int]] = []
+        for u_lo, u_hi in unk_spans:
+            if u_hi > u_lo:
+                s_bp = graph.ref_step_ranges[u_lo][0]
+                e_bp = graph.ref_step_ranges[u_hi - 1][1]
+                if e_bp > s_bp:
+                    raw_bp.append((s_bp, e_bp))
+        return tuple(merge_intervals(raw_bp)) if raw_bp else ()
+
+    def _complement_spans(
+        src_x: int,
+        snk_x: int,
+        covered_ivs: Iterable[tuple[int, int]],
+        zero_pts: Iterable[int] = (),
+    ) -> tuple[tuple[int, int], ...]:
+        pos_cov = [
+            (max(src_x, lo), min(snk_x, hi))
+            for lo, hi in covered_ivs
+            if hi > lo and max(src_x, lo) < min(snk_x, hi)
+        ]
+        merged_cov = list(merge_intervals(pos_cov)) if pos_cov else []
+        out_sp: list[tuple[int, int]] = []
+        cur = src_x
+        for c_lo, c_hi in merged_cov:
+            if c_lo > cur:
+                out_sp.append((cur, c_lo))
+            cur = max(cur, c_hi)
+        if snk_x > cur:
+            out_sp.append((cur, snk_x))
+        for pt in zero_pts:
+            if src_x <= pt <= snk_x:
+                out_sp.append((pt, pt))
+        return _merge_rank_spans(out_sp)
 
     if m_w == 0:
         unm_nids_pure = tuple(sorted(_slice_nids_str(b_slice))) if n_w > 0 else ()
@@ -5059,7 +5131,7 @@ def _solve_window_fallback_core(
 
             # Build alternating sequence of subproblems and mandatory segments
             piece_options: list[tuple[tuple[_TransitionEdge, ...], ...]] = []
-            piece_wins: list[_SolvedContigWindow] = []
+            piece_wins: list[tuple[_SolvedContigWindow, int]] = []
             all_pieces_complete = True
             prod_paths = 1
             max_stitch_paths = 64
@@ -5088,19 +5160,22 @@ def _solve_window_fallback_core(
                     )
                     piece_options.append((ep,))
                     piece_wins.append(
-                        _SolvedContigWindow(
-                            anc_l=anc_l_w + sb_lo,
-                            anc_r=r_lo_w + sb_hi,
-                            member_tdev_indices=kept_tup,
-                            is_single_full_tdev=is_single_full,
-                            win_has_mh=bool(mh_w),
-                            fallback_reason=fb_reason,
-                            internal_ins_ranks=(r_lo_w + sb_lo,),
-                            unmatched_ins_node_ids=tuple(
-                                sorted(
-                                    _slice_nids_str(b_slice[sq_lo:sq_hi])
-                                )
+                        (
+                            _SolvedContigWindow(
+                                anc_l=anc_l_w + sb_lo,
+                                anc_r=r_lo_w + sb_hi,
+                                member_tdev_indices=kept_tup,
+                                is_single_full_tdev=is_single_full,
+                                win_has_mh=bool(mh_w),
+                                fallback_reason=fb_reason,
+                                internal_ins_ranks=(r_lo_w + sb_lo,),
+                                unmatched_ins_node_ids=tuple(
+                                    sorted(
+                                        _slice_nids_str(b_slice[sq_lo:sq_hi])
+                                    )
+                                ),
                             ),
+                            sq_lo,
                         )
                     )
                     return
@@ -5135,23 +5210,26 @@ def _solve_window_fallback_core(
                     )
                     sub_paths_out = (_shift_compressed_path(sub_pinned, sb_lo, sq_lo),)
                     piece_wins.append(
-                        _SolvedContigWindow(
-                            anc_l=anc_l_w + sb_lo,
-                            anc_r=r_lo_w + sb_hi,
-                            member_tdev_indices=kept_tup,
-                            is_single_full_tdev=is_single_full,
-                            win_has_mh=bool(mh_w),
-                            fallback_reason=None,
-                            unambiguous_cnvs=sub_res_p.unambiguous_cnvs,
-                            subthreshold_cnvs=sub_res_p.subthreshold_cnvs,
-                            ambiguous_cnv_loci=sub_res_p.ambiguous_cnv_loci,
-                            unambiguous_dels=sub_res_p.unambiguous_dels,
-                            has_del_ambiguity=sub_res_p.has_del_ambiguity,
-                            equal_copy_spans=sub_res_p.equal_copy_spans,
-                            non_preserved_ref_bp_ivs=sub_res_p.non_preserved_ref_bp_ivs,
-                            matched_1to1_ranks=sub_res_p.matched_1to1_ranks,
-                            internal_ins_ranks=sub_res_p.internal_ins_ranks,
-                            unmatched_ins_node_ids=sub_res_p.unmatched_ins_node_ids,
+                        (
+                            _SolvedContigWindow(
+                                anc_l=anc_l_w + sb_lo,
+                                anc_r=r_lo_w + sb_hi,
+                                member_tdev_indices=kept_tup,
+                                is_single_full_tdev=is_single_full,
+                                win_has_mh=bool(mh_w),
+                                fallback_reason=None,
+                                unambiguous_cnvs=sub_res_p.unambiguous_cnvs,
+                                subthreshold_cnvs=sub_res_p.subthreshold_cnvs,
+                                ambiguous_cnv_loci=sub_res_p.ambiguous_cnv_loci,
+                                unambiguous_dels=sub_res_p.unambiguous_dels,
+                                has_del_ambiguity=sub_res_p.has_del_ambiguity,
+                                equal_copy_spans=sub_res_p.equal_copy_spans,
+                                non_preserved_ref_bp_ivs=sub_res_p.non_preserved_ref_bp_ivs,
+                                matched_1to1_ranks=sub_res_p.matched_1to1_ranks,
+                                internal_ins_ranks=sub_res_p.internal_ins_ranks,
+                                unmatched_ins_node_ids=sub_res_p.unmatched_ins_node_ids,
+                            ),
+                            sq_lo,
                         )
                     )
                 elif (
@@ -5168,23 +5246,26 @@ def _solve_window_fallback_core(
                             for p in sub_paths_raw
                         )
                         piece_wins.append(
-                            _SolvedContigWindow(
-                                anc_l=anc_l_w + sb_lo,
-                                anc_r=r_lo_w + sb_hi,
-                                member_tdev_indices=kept_tup,
-                                is_single_full_tdev=is_single_full,
-                                win_has_mh=bool(mh_w),
-                                fallback_reason=None,
-                                unambiguous_cnvs=sub_res.unambiguous_cnvs,
-                                subthreshold_cnvs=sub_res.subthreshold_cnvs,
-                                ambiguous_cnv_loci=sub_res.ambiguous_cnv_loci,
-                                unambiguous_dels=sub_res.unambiguous_dels,
-                                has_del_ambiguity=sub_res.has_del_ambiguity,
-                                equal_copy_spans=sub_res.equal_copy_spans,
-                                non_preserved_ref_bp_ivs=sub_res.non_preserved_ref_bp_ivs,
-                                matched_1to1_ranks=sub_res.matched_1to1_ranks,
-                                internal_ins_ranks=sub_res.internal_ins_ranks,
-                                unmatched_ins_node_ids=sub_res.unmatched_ins_node_ids,
+                            (
+                                _SolvedContigWindow(
+                                    anc_l=anc_l_w + sb_lo,
+                                    anc_r=r_lo_w + sb_hi,
+                                    member_tdev_indices=kept_tup,
+                                    is_single_full_tdev=is_single_full,
+                                    win_has_mh=bool(mh_w),
+                                    fallback_reason=None,
+                                    unambiguous_cnvs=sub_res.unambiguous_cnvs,
+                                    subthreshold_cnvs=sub_res.subthreshold_cnvs,
+                                    ambiguous_cnv_loci=sub_res.ambiguous_cnv_loci,
+                                    unambiguous_dels=sub_res.unambiguous_dels,
+                                    has_del_ambiguity=sub_res.has_del_ambiguity,
+                                    equal_copy_spans=sub_res.equal_copy_spans,
+                                    non_preserved_ref_bp_ivs=sub_res.non_preserved_ref_bp_ivs,
+                                    matched_1to1_ranks=sub_res.matched_1to1_ranks,
+                                    internal_ins_ranks=sub_res.internal_ins_ranks,
+                                    unmatched_ins_node_ids=sub_res.unmatched_ins_node_ids,
+                                ),
+                                sq_lo,
                             )
                         )
                     else:
@@ -5202,7 +5283,7 @@ def _solve_window_fallback_core(
                             _allow_mandatory_split=False,
                             _min_hom_bp_override=full_min_hom_bp_p1,
                         )
-                        piece_wins.append(sub_win_fb)
+                        piece_wins.append((sub_win_fb, sq_lo))
                         if sub_fb_paths is not None:
                             sub_paths_out = tuple(
                                 _shift_compressed_path(p, sb_lo, sq_lo)
@@ -5223,7 +5304,7 @@ def _solve_window_fallback_core(
                         _allow_mandatory_split=False,
                         _min_hom_bp_override=full_min_hom_bp_p1,
                     )
-                    piece_wins.append(sub_win_fb)
+                    piece_wins.append((sub_win_fb, sq_lo))
                     if sub_fb_paths is not None:
                         sub_paths_out = tuple(
                             _shift_compressed_path(p, sb_lo, sq_lo)
@@ -5303,7 +5384,10 @@ def _solve_window_fallback_core(
             eq_spans_p1: set[tuple[int, int, tuple[tuple[str, str], ...], int]] = set()
             ins_ranks_p1: set[int] = set()
             unm_nids_p1: set[str] = set()
-            for pw in piece_wins:
+            stop_reasons_p1: list[str] = []
+            unk_ref_spans_p1: list[tuple[int, int]] = []
+            unk_q_spans_p1: list[tuple[int, int]] = []
+            for pw, pw_sq_lo in piece_wins:
                 unamb_cnvs_p1.extend(pw.unambiguous_cnvs)
                 sub_cnvs_p1.extend(pw.subthreshold_cnvs)
                 ambig_loci_p1.update(pw.ambiguous_cnv_loci)
@@ -5311,6 +5395,12 @@ def _solve_window_fallback_core(
                 eq_spans_p1.update(pw.equal_copy_spans)
                 ins_ranks_p1.update(pw.internal_ins_ranks)
                 unm_nids_p1.update(pw.unmatched_ins_node_ids)
+                stop_reasons_p1.extend(pw.fallback_stop_reasons)
+                unk_ref_spans_p1.extend(pw.unknown_ref_rank_spans)
+                for uq_s, uq_e in pw.unknown_query_rank_spans:
+                    unk_q_spans_p1.append((pw_sq_lo + uq_s, pw_sq_lo + uq_e))
+            if all_pieces_complete and prod_paths > max_stitch_paths:
+                stop_reasons_p1.append("stitch_path_limit")
             for seg_bs, seg_be, _, _ in m_segs:
                 matched_ranks_p1.update(range(r_lo_w + seg_bs, r_lo_w + seg_be))
                 seg_len = seg_be - seg_bs
@@ -5329,6 +5419,34 @@ def _solve_window_fallback_core(
                     es for es in eq_spans_p1
                     if all(nid not in unm_nids_p1 for nid, _ in es[2])
                 }
+            unk_ref_merged_p1 = _merge_rank_spans(unk_ref_spans_p1)
+            unk_q_merged_p1 = _merge_rank_spans(unk_q_spans_p1)
+            if unk_ref_merged_p1:
+                kept_unamb_p1: list[WindowCNVObservation] = []
+                for o_p1 in unamb_cnvs_p1:
+                    if _rank_span_overlaps(o_p1.r_lo, o_p1.r_hi, unk_ref_merged_p1):
+                        ambig_loci_p1.add((o_p1.r_lo, o_p1.r_hi, o_p1.unit_tokens))
+                    else:
+                        kept_unamb_p1.append(o_p1)
+                unamb_cnvs_p1 = kept_unamb_p1
+                kept_sub_p1: list[WindowCNVObservation] = []
+                for o_p1 in sub_cnvs_p1:
+                    if _rank_span_overlaps(o_p1.r_lo, o_p1.r_hi, unk_ref_merged_p1):
+                        ambig_loci_p1.add((o_p1.r_lo, o_p1.r_hi, o_p1.unit_tokens))
+                    else:
+                        kept_sub_p1.append(o_p1)
+                sub_cnvs_p1 = kept_sub_p1
+                eq_spans_p1 = {
+                    es for es in eq_spans_p1
+                    if not _rank_span_overlaps(es[0], es[1], unk_ref_merged_p1)
+                }
+                matched_ranks_p1 = {
+                    r for r in matched_ranks_p1
+                    if not _rank_span_overlaps(r, r + 1, unk_ref_merged_p1)
+                }
+            has_proven_p1 = bool(
+                unamb_cnvs_p1 or sub_cnvs_p1 or matched_ranks_p1 or eq_spans_p1
+            )
             return (
                 _SolvedContigWindow(
                     anc_l=anc_l_w,
@@ -5347,6 +5465,12 @@ def _solve_window_fallback_core(
                     matched_1to1_ranks=tuple(sorted(matched_ranks_p1)),
                     internal_ins_ranks=tuple(sorted(ins_ranks_p1)),
                     unmatched_ins_node_ids=tuple(sorted(unm_nids_p1)),
+                    solve_status="partial" if has_proven_p1 else "unresolved",
+                    fallback_stop_reasons=tuple(dict.fromkeys(stop_reasons_p1)),
+                    unknown_ref_bp_ivs=_rank_spans_to_bp_ivs(unk_ref_merged_p1),
+                    unknown_ref_rank_spans=unk_ref_merged_p1,
+                    unknown_query_rank_spans=unk_q_merged_p1,
+                    del_consensus_suspended=True,
                 ),
                 None,
             )
@@ -5385,10 +5509,16 @@ def _solve_window_fallback_core(
                 member_tdev_indices=kept_tup,
                 is_single_full_tdev=is_single_full,
                 win_has_mh=bool(mh_w),
-                fallback_reason=f"{fb_reason}:phase_index_limit",
+                fallback_reason=fb_reason,
                 has_del_ambiguity=True,
-                non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),),
+                non_preserved_ref_bp_ivs=((ref_s_w, ref_e_w),) if ref_e_w > ref_s_w else (),
                 unmatched_ins_node_ids=tuple(sorted(_slice_nids_str(b_slice))),
+                solve_status="unresolved",
+                fallback_stop_reasons=("phase_index_limit",),
+                unknown_ref_bp_ivs=((ref_s_w, ref_e_w),) if ref_e_w > ref_s_w else (),
+                unknown_ref_rank_spans=((r_lo_w, r_hi_w),),
+                unknown_query_rank_spans=((0, n_w),),
+                del_consensus_suspended=True,
             ),
             None,
         )
@@ -5531,6 +5661,7 @@ def _solve_window_fallback_core(
     max_macro_edges_gen = 512
     generation_budget = 65_536
     split_generation_unknown: set[tuple[tuple[str, str], ...]] = set()
+    split_stop_reason_by_can: dict[tuple[tuple[str, str], ...], str] = {}
     deferred_split_units: list[
         tuple[
             Unit,
@@ -5876,6 +6007,7 @@ def _solve_window_fallback_core(
         split_pair_cnt = (len(b_list) + len(extra_b)) * (len(q_list) + len(extra_q))
         if q_split_over_budget or b_split_over_budget:
             split_generation_unknown.add(can_u)
+            split_stop_reason_by_can[can_u] = "unit_pair_limit"
         elif (extra_q or extra_b) and split_pair_cnt > max_macro_edges_gen:
             unsplit_pair_cnt = len(b_list) * len(q_list)
             if unsplit_pair_cnt <= min(max_unit_pairs, max_macro_edges_gen):
@@ -5884,6 +6016,11 @@ def _solve_window_fallback_core(
                 )
             else:
                 split_generation_unknown.add(can_u)
+                split_stop_reason_by_can[can_u] = (
+                    "unit_pair_limit"
+                    if unsplit_pair_cnt > max_unit_pairs
+                    else "split_edge_limit"
+                )
         else:
             if extra_q:
                 q_list.extend(extra_q)
@@ -5914,6 +6051,7 @@ def _solve_window_fallback_core(
     # Unbuilt products are unknown regions, not evidence for a particular path.
     generation_unknown: list[tuple[int, int, int, int]] = []
     generation_ambiguous: set[CNVLocusKey] = set()
+    gen_stop_reasons: list[str] = []
 
     def _node_bounds(
         steps_seq: Sequence[Step],
@@ -5944,6 +6082,14 @@ def _solve_window_fallback_core(
         if can_u in split_generation_unknown or pair_cost > min(
             max_unit_pairs, generation_budget
         ):
+            if can_u in split_generation_unknown:
+                gen_stop_reasons.append(
+                    split_stop_reason_by_can.get(can_u, "unit_pair_limit")
+                )
+            elif pair_cost > max_unit_pairs:
+                gen_stop_reasons.append("unit_pair_limit")
+            else:
+                gen_stop_reasons.append("generation_budget")
             generation_ambiguous.update(
                 (r_lo_w + x[0], r_lo_w + x[1], can_u) for x in b_list
             )
@@ -6451,6 +6597,8 @@ def _solve_window_fallback_core(
             }
         return c_map, eq_set, sv_loss_ivs, matched_ranks_c, ins_ranks_c, unm_nids_c
 
+    gen_unk_ref_spans: list[tuple[int, int]] = []
+    gen_unk_q_spans: list[tuple[int, int]] = []
     if generation_unknown:
         # Partition the combined rectangles at cuts ordered on BOTH axes.
         # This closes unknown regions transitively over all competitors
@@ -6462,10 +6610,14 @@ def _solve_window_fallback_core(
         for idx in range(len(boxes) - 1, -1, -1):
             suffix_q[idx] = min(suffix_q[idx + 1], boxes[idx][0][2])
         macro_edges = []
+        cur_b0 = m_w
+        cur_q0 = n_w
         end_b = end_q = 0
         block: list[MacroEdge] = []
         unknown = False
-        for idx, ((_, i2, _, j2), edge) in enumerate(boxes):
+        for idx, ((i1_b, i2, j1_b, j2), edge) in enumerate(boxes):
+            cur_b0 = min(cur_b0, i1_b)
+            cur_q0 = min(cur_q0, j1_b)
             end_b, end_q = max(end_b, i2), max(end_q, j2)
             if edge is None:
                 unknown = True
@@ -6480,8 +6632,13 @@ def _solve_window_fallback_core(
                     (r_lo_w + e[0], r_lo_w + e[1], e[5])
                     for e in block if e[4] in ("SV_CNV", "SUB_CNV")
                 )
+                gen_unk_ref_spans.append((r_lo_w + cur_b0, r_lo_w + end_b))
+                gen_unk_q_spans.append((cur_q0, end_q))
             else:
                 macro_edges.extend(block)
+            cur_b0 = m_w
+            cur_q0 = n_w
+            end_b = end_q = 0
             block = []
             unknown = False
     macro_edges.sort(key=lambda e: (e[0], e[1], e[2], e[3]))
@@ -6769,6 +6926,9 @@ def _solve_window_fallback_core(
         set[CNVLocusKey],
         bool,
         tuple[tuple[int, int, int, int], ...],
+        str | None,
+        tuple[tuple[int, int], ...],
+        tuple[tuple[int, int], ...],
     ]:
         # Two-stage exact lexicographic DP over macro edges (`Opt_6 <= Opt_3`):
         # Stage 1: maximize (S1, S2, S3) where gaps contribute (0, 0, 0).
@@ -6896,6 +7056,21 @@ def _solve_window_fallback_core(
                     conf_3[loc_3] = _cnv_observation(ed_3)
                 else:
                     ambig_3.add(loc_3)
+            cov_r_3 = [
+                (r_lo_w + ed_u[0], r_lo_w + ed_u[1]) for ed_u in unanimous_3
+            ] + [(loc_3[0], loc_3[1]) for loc_3 in conf_3]
+            cov_q_3 = [(ed_u[2], ed_u[3]) for ed_u in unanimous_3]
+            zero_pts_3 = [
+                r_lo_w + gb0 for gb0, gb1, _, _ in unknown_boxes_blk if gb0 == gb1
+            ]
+            blk_unk_r_3 = _merge_rank_spans(
+                list(_complement_spans(r_lo_w + source[0], r_lo_w + sink[0], cov_r_3, zero_pts_3))
+                + [(r_lo_w + gb0, r_lo_w + gb1) for gb0, gb1, _, _ in unknown_boxes_blk]
+            )
+            blk_unk_q_3 = _merge_rank_spans(
+                list(_complement_spans(source[1], sink[1], cov_q_3))
+                + [(gq0, gq1) for _, _, gq0, gq1 in unknown_boxes_blk]
+            )
             return (
                 [],
                 [tuple(unanimous_3)],
@@ -6903,6 +7078,9 @@ def _solve_window_fallback_core(
                 ambig_3,
                 False,
                 tuple(unknown_boxes_blk),
+                "gap_homolog_limit",
+                blk_unk_r_3,
+                blk_unk_q_3,
             )
 
         # Stage 2 exact 6-tuple DP on active Opt_3 sub-DAG
@@ -6985,7 +7163,7 @@ def _solve_window_fallback_core(
                         del stk_t[s0:]
 
             _enum_t(src_v)
-            return exact_t_paths, [], {}, set(), True, ()
+            return exact_t_paths, [], {}, set(), True, (), None, (), ()
 
         ways_out_6 = [0] * (k_me + 2)
         ways_out_6[snk_v] = 1
@@ -7012,7 +7190,40 @@ def _solve_window_fallback_core(
                 confirmed_6[loc_6] = _cnv_observation(ed_6)
             else:
                 ambiguous_6.add(loc_6)
-        return [], [tuple(unanimous_6)], confirmed_6, ambiguous_6, False, ()
+        zero_pts_6: list[int] = []
+        for ui in active_u_order:
+            w_u_z = ways_in_6[ui]
+            if w_u_z == 0:
+                continue
+            g_bi_z = source[0] if ui == src_v else edges[ui][1]
+            g_qi_z = source[1] if ui == src_v else edges[ui][3]
+            for vi, mult_z, _ in opt_adj_6.get(ui, ()):
+                if ways_out_6[vi] == 0:
+                    continue
+                g_be_z = sink[0] if vi == snk_v else edges[vi][0]
+                g_qe_z = sink[1] if vi == snk_v else edges[vi][2]
+                if g_bi_z == g_be_z and g_qe_z > g_qi_z:
+                    if w_u_z * mult_z * ways_out_6[vi] < n_opt_6:
+                        zero_pts_6.append(r_lo_w + g_bi_z)
+        cov_r_6 = [
+            (r_lo_w + ed_u[0], r_lo_w + ed_u[1]) for ed_u in unanimous_6
+        ] + [(loc_6[0], loc_6[1]) for loc_6 in confirmed_6]
+        cov_q_6 = [(ed_u[2], ed_u[3]) for ed_u in unanimous_6]
+        blk_unk_r_6 = _complement_spans(
+            r_lo_w + source[0], r_lo_w + sink[0], cov_r_6, zero_pts_6
+        )
+        blk_unk_q_6 = _complement_spans(source[1], sink[1], cov_q_6)
+        return (
+            [],
+            [tuple(unanimous_6)],
+            confirmed_6,
+            ambiguous_6,
+            False,
+            (),
+            "macro_path_limit",
+            blk_unk_r_6,
+            blk_unk_q_6,
+        )
 
     whole_source, whole_sink = (0, 0), (m_w, n_w)
     counted_cnvs: dict[CNVLocusKey, WindowCNVObservation] = {}
@@ -7021,11 +7232,22 @@ def _solve_window_fallback_core(
     chains_to_eval_inc: list[tuple[MacroEdge | _TransitionEdge, ...]] = []
     complete_macro = True
     gap_unknown_boxes: list[tuple[int, int, int, int]] = []
+    stop_reasons_p2: list[str] = list(gen_stop_reasons)
+    unk_ref_ranks_p2: list[tuple[int, int]] = list(gen_unk_ref_spans)
+    unk_q_ranks_p2: list[tuple[int, int]] = list(gen_unk_q_spans)
 
     if len(macro_edges) <= max_macro_edges:
-        t_paths_s, m_chains_s, cnt_s, amb_s, blk_ok_s, g_unk_s = _solve_macro_block(
-            macro_edges, whole_source, whole_sink
-        )
+        (
+            t_paths_s,
+            m_chains_s,
+            cnt_s,
+            amb_s,
+            blk_ok_s,
+            g_unk_s,
+            blk_stop_s,
+            blk_unk_r_s,
+            blk_unk_q_s,
+        ) = _solve_macro_block(macro_edges, whole_source, whole_sink)
         counted_cnvs.update(cnt_s)
         extra_ambig_cnvs.update(amb_s)
         gap_unknown_boxes.extend(g_unk_s)
@@ -7034,6 +7256,10 @@ def _solve_window_fallback_core(
         else:
             complete_macro = False
             chains_to_eval_inc = list(m_chains_s)
+            if blk_stop_s is not None:
+                stop_reasons_p2.append(blk_stop_s)
+            unk_ref_ranks_p2.extend(blk_unk_r_s)
+            unk_q_ranks_p2.extend(blk_unk_q_s)
     else:
         suffix_start = [whole_sink] * (len(macro_edges) + 1)
         for idx in range(len(macro_edges) - 1, -1, -1):
@@ -7073,11 +7299,22 @@ def _solve_window_fallback_core(
             if cost > comparisons_left:
                 extra_ambig_cnvs.update(_cnv_loci(edges))
                 complete_macro = False
+                stop_reasons_p2.append("macro_edge_limit")
+                unk_ref_ranks_p2.append((r_lo_w + source[0], r_lo_w + sink[0]))
+                unk_q_ranks_p2.append((source[1], sink[1]))
                 continue
             comparisons_left -= cost
-            t_ch_b, m_ch_b, blk_cnvs, blk_amb, blk_ok, blk_g_unk = _solve_macro_block(
-                edges, source, sink
-            )
+            (
+                t_ch_b,
+                m_ch_b,
+                blk_cnvs,
+                blk_amb,
+                blk_ok,
+                blk_g_unk,
+                blk_stop,
+                blk_unk_r,
+                blk_unk_q,
+            ) = _solve_macro_block(edges, source, sink)
             counted_cnvs.update(blk_cnvs)
             extra_ambig_cnvs.update(blk_amb)
             gap_unknown_boxes.extend(blk_g_unk)
@@ -7089,8 +7326,36 @@ def _solve_window_fallback_core(
                 complete_macro = False
                 m_block_opts[block_idx] = list(m_ch_b)
                 n_global_paths = max_macro_paths + 1
+                if blk_stop is not None:
+                    stop_reasons_p2.append(blk_stop)
+                unk_ref_ranks_p2.extend(blk_unk_r)
+                unk_q_ranks_p2.extend(blk_unk_q)
 
-        complete_macro &= n_global_paths <= max_macro_paths
+        if n_global_paths > max_macro_paths:
+            complete_macro = False
+            stop_reasons_p2.append("macro_path_limit")
+            for block_idx, t_choices in enumerate(t_block_opts):
+                if len(t_choices) <= 1:
+                    continue
+                _, _, source_b, sink_b = blocks[block_idx]
+                common_e_b = set.intersection(*(set(p_b) for p_b in t_choices))
+                cov_rb = [
+                    (r_lo_w + e_b.i1, r_lo_w + e_b.i2)
+                    for e_b in common_e_b
+                    if e_b.kind not in ("DEL", "INS")
+                ]
+                cov_qb = [
+                    (e_b.j1, e_b.j2)
+                    for e_b in common_e_b
+                    if e_b.kind not in ("DEL", "INS")
+                ]
+                unk_ref_ranks_p2.extend(
+                    _complement_spans(r_lo_w + source_b[0], r_lo_w + sink_b[0], cov_rb)
+                )
+                unk_q_ranks_p2.extend(
+                    _complement_spans(source_b[1], sink_b[1], cov_qb)
+                )
+
         if complete_macro:
             ordered_t: list[list[tuple[_TransitionEdge, ...]]] = []
             for block_idx, t_choices in enumerate(t_block_opts):
@@ -7185,6 +7450,9 @@ def _solve_window_fallback_core(
                     break
             if not sat_ds:
                 complete_macro = False
+                stop_reasons_p2.append("split_edge_limit")
+                unk_ref_ranks_p2.append((r_lo_w + min_b_ds, r_lo_w + max_b_ds))
+                unk_q_ranks_p2.append((min_q_ds, max_q_ds))
                 generation_unknown.append((min_b_ds, max_b_ds, min_q_ds, max_q_ds))
                 for ch_ds in complete_t_paths:
                     for e_ds in ch_ds:
@@ -7329,6 +7597,9 @@ def _solve_window_fallback_core(
                 ):
                     continue
                 complete_macro = False
+                stop_reasons_p2.append("step_edge_limit")
+                unk_ref_ranks_p2.append((r_lo_w + ub_lo, r_lo_w + ub_hi))
+                unk_q_ranks_p2.append((uq_lo_d, uq_hi_d))
                 generation_unknown.append((ub_lo, ub_hi, uq_lo_d, uq_hi_d))
                 for ch_d in complete_t_paths:
                     for e_d in ch_d:
@@ -7375,6 +7646,9 @@ def _solve_window_fallback_core(
                 ):
                     continue
                 complete_macro = False
+                stop_reasons_p2.append("inv_edge_limit")
+                unk_ref_ranks_p2.append((r_lo_w + ub_lo_i, r_lo_w + ub_hi_i))
+                unk_q_ranks_p2.append((uq_lo_i, uq_hi_i))
                 generation_unknown.append((ub_lo_i, ub_hi_i, uq_lo_i, uq_hi_i))
                 for ch_i in complete_t_paths:
                     for e_i in ch_i:
@@ -7454,11 +7728,19 @@ def _solve_window_fallback_core(
         union_unm_nids.update(un_s)
         all_cnv_keys_fb.update(c_m.keys())
 
+    unk_ref_merged_p2 = _merge_rank_spans(unk_ref_ranks_p2)
+    if not unk_ref_merged_p2:
+        unk_ref_merged_p2 = ((r_lo_w, r_hi_w),)
+    unk_q_merged_p2 = _merge_rank_spans(unk_q_ranks_p2)
+    if not unk_q_merged_p2 and n_w > 0:
+        unk_q_merged_p2 = ((0, n_w),)
+
     unamb_cnvs_out: list[WindowCNVObservation] = []
     sub_cnvs_out: list[WindowCNVObservation] = []
     ambig_cnvs_out: set[CNVLocusKey] = set(extra_ambig_cnvs)
     for lk in sorted(all_cnv_keys_fb):
-        if lk in ambig_cnvs_out:
+        if lk in ambig_cnvs_out or _rank_span_overlaps(lk[0], lk[1], unk_ref_merged_p2):
+            ambig_cnvs_out.add(lk)
             continue
         obs0 = per_c_cnvs[0].get(lk)
         if obs0 is not None and all(
@@ -7471,14 +7753,21 @@ def _solve_window_fallback_core(
         else:
             ambig_cnvs_out.add(lk)
 
-    common_eq_fb = (
-        tuple(sorted(set.intersection(*per_c_eq))) if per_c_eq else ()
+    common_eq_fb = tuple(
+        es
+        for es in sorted(set.intersection(*per_c_eq) if per_c_eq else ())
+        if not _rank_span_overlaps(es[0], es[1], unk_ref_merged_p2)
     )
-    common_mr_fb = (
-        tuple(sorted(set.intersection(*per_c_mr))) if per_c_mr else ()
+    common_mr_fb = tuple(
+        r_m
+        for r_m in sorted(set.intersection(*per_c_mr) if per_c_mr else ())
+        if not _rank_span_overlaps(r_m, r_m + 1, unk_ref_merged_p2)
     )
     merged_np_out = (
         tuple(merge_intervals(all_loss_ivs)) if all_loss_ivs else ()
+    )
+    has_proven_p2 = bool(
+        unamb_cnvs_out or sub_cnvs_out or common_eq_fb or common_mr_fb
     )
 
     return (
@@ -7499,6 +7788,12 @@ def _solve_window_fallback_core(
             matched_1to1_ranks=common_mr_fb,
             internal_ins_ranks=tuple(sorted(union_ins_r)),
             unmatched_ins_node_ids=tuple(sorted(union_unm_nids)),
+            solve_status="partial" if has_proven_p2 else "unresolved",
+            fallback_stop_reasons=tuple(dict.fromkeys(stop_reasons_p2)),
+            unknown_ref_bp_ivs=_rank_spans_to_bp_ivs(unk_ref_merged_p2),
+            unknown_ref_rank_spans=unk_ref_merged_p2,
+            unknown_query_rank_spans=unk_q_merged_p2,
+            del_consensus_suspended=True,
         ),
         None,
     )
@@ -11280,6 +11575,12 @@ def run_chromosome_pipeline(
     matched_win_ranks_by_contig: dict[int, set[int]] = collections.defaultdict(
         set
     )
+    unknown_rank_spans_by_contig: dict[int, list[tuple[int, int]]] = (
+        collections.defaultdict(list)
+    )
+    unknown_del_bp_by_contig: dict[int, list[tuple[int, int]]] = (
+        collections.defaultdict(list)
+    )
 
     def _enclosing_ref_step_span(
         d_lo: int, d_hi: int, abs_s: int, abs_e: int
@@ -11342,6 +11643,21 @@ def run_chromosome_pipeline(
             non_preserved_bp_by_contig[c_idx_sw].extend(
                 sw.non_preserved_ref_bp_ivs
             )
+            if sw.unknown_ref_rank_spans:
+                unknown_rank_spans_by_contig[c_idx_sw].extend(
+                    sw.unknown_ref_rank_spans
+                )
+            if sw.unknown_ref_bp_ivs:
+                unknown_del_bp_by_contig[c_idx_sw].extend(
+                    sw.unknown_ref_bp_ivs
+                )
+            if sw.del_consensus_suspended:
+                sw_bp_s = graph.ref_step_ranges[sw.anc_l][1]
+                sw_bp_e = graph.ref_step_ranges[sw.anc_r][0]
+                if sw_bp_e > sw_bp_s:
+                    unknown_del_bp_by_contig[c_idx_sw].append(
+                        (sw_bp_s, sw_bp_e)
+                    )
             for c_obs in sw.unambiguous_cnvs:
                 has_mh_cnv = (
                     sw.win_has_mh
@@ -11445,6 +11761,25 @@ def run_chromosome_pipeline(
                 return True
             pos += 1
         return False
+
+    def _contig_has_unknown_rank_overlap(
+        c_idx_u: int,
+        r_a: int,
+        r_b: int,
+    ) -> bool:
+        spans_u = unknown_rank_spans_by_contig.get(c_idx_u)
+        if not spans_u:
+            return False
+        if r_a + 1 == r_b:
+            return any(
+                (u_lo < r_b < u_hi) or (u_lo == u_hi == r_b)
+                for u_lo, u_hi in spans_u
+            )
+        return any(
+            max(u_lo, r_a + 1) < min(u_hi, r_b)
+            or (u_lo == u_hi and r_a + 1 <= u_lo <= r_b)
+            for u_lo, u_hi in spans_u
+        )
 
     guard_unres_indices_by_pair: dict[tuple[int, int], list[int]] = (
         collections.defaultdict(list)
@@ -11665,6 +12000,7 @@ def run_chromosome_pipeline(
                             ckey in guard_res.contig_had_masked_repeat
                             or ckey in guard_res.contig_had_subtracted_homolog
                             or had_subtracted_rep
+                            or _contig_has_unknown_rank_overlap(ckey, rank_a, rank_b)
                         ):
                             contig_sig_by_hap[hap_id].append(".")
                         elif _contig_covers_anchor_pair(ca, rank_a, rank_b):
@@ -11678,6 +12014,7 @@ def run_chromosome_pipeline(
                     elif (
                         ckey in guard_res.contig_had_masked_repeat
                         or ckey in guard_res.contig_had_subtracted_homolog
+                        or _contig_has_unknown_rank_overlap(ckey, rank_a, rank_b)
                     ):
                         contig_sig_by_hap[hap_id].append(".")
                     elif _contig_covers_anchor_pair(
@@ -11898,6 +12235,15 @@ def run_chromosome_pipeline(
                     else:
                         cnv_calls[hap_id].append(".")
                     continue
+                if any(
+                    max(u_lo, cnv_r_lo) < min(u_hi, cnv_r_hi)
+                    or (u_lo == u_hi and cnv_r_lo < u_lo < cnv_r_hi)
+                    for u_lo, u_hi in unknown_rank_spans_by_contig.get(
+                        ca.contig_idx, ()
+                    )
+                ):
+                    cnv_calls[hap_id].append(".")
+                    continue
                 if (
                     cnv_r_lo,
                     cnv_r_hi,
@@ -12009,6 +12355,11 @@ def run_chromosome_pipeline(
                 elif any(
                     max(d_ref_s, ns0) < min(d_ref_e, ne0)
                     for ns0, ne0 in non_preserved_bp_by_contig.get(
+                        ca.contig_idx, ()
+                    )
+                ) or any(
+                    max(d_ref_s, us0) < min(d_ref_e, ue0)
+                    for us0, ue0 in unknown_del_bp_by_contig.get(
                         ca.contig_idx, ()
                     )
                 ):
