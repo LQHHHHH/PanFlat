@@ -785,3 +785,243 @@ def test_homolog_budget_fast_fail_and_shared_bitmask_parity() -> None:
     assert (time.perf_counter() - t_p2) < 0.5
     assert res_p2.solve_status == "unresolved"
     assert res_p2.fallback_reason == "homolog_pair_limit(300001>300000)"
+
+
+def _brute_expand_oracle(
+    rects: set[tuple[int, int, int, int]],
+    m: int,
+    n: int,
+    ref_cum: list[int],
+    q_cum: list[int],
+    b_bits: list[int],
+    q_bits: list[int],
+    min_hom_bp: int,
+    reach3: tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]] | None,
+) -> set[tuple[int, int, int, int]]:
+    from panflat.sv_window_core import _span_bitmask
+
+    n_cols = n + 1
+    out: set[tuple[int, int, int, int]] = set()
+    best3 = reach3[0] if reach3 is not None else (0, 0, 0)
+    fwd3 = reach3[1] if reach3 is not None else {}
+    bwd3 = reach3[2] if reach3 is not None else {}
+    for i1 in range(m):
+        for i2 in range(i1 + 1, m + 1):
+            if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
+                continue
+            bnm = _span_bitmask(b_bits, i1, i2)
+            for j1 in range(n):
+                for j2 in range(j1 + 1, n + 1):
+                    if q_cum[j2] - q_cum[j1] < min_hom_bp:
+                        continue
+                    if (bnm & _span_bitmask(q_bits, j1, j2)) != 0:
+                        continue
+                    if not any(i1 <= bl and bh <= i2 and j1 <= ql and qh <= j2 for bl, bh, ql, qh in rects):
+                        continue
+                    if reach3 is not None:
+                        f3 = fwd3.get(i1 * n_cols + j1)
+                        b3 = bwd3.get(i2 * n_cols + j2)
+                        if f3 is None or b3 is None or (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
+                            continue
+                    out.add((i1, i2, j1, j2))
+    return out
+
+
+def test_expand_homolog_pareto_exact_parity_and_hang_regression() -> None:
+    """Verify exact brute-force parity and <0.5s runtime on real 37-hap stall topologies."""
+    from panflat.local_sv_solver import _cum_bp_for_steps
+    from panflat.sv_window_core import (
+        _build_step_bitmasks,
+        _compute_s123_reachability,
+        _expand_homolog_candidates,
+        _expand_homolog_via_reach3,
+    )
+
+    rng = random.Random(20261213)
+    for seed in range(50):
+        m = rng.randint(1, 18) if seed % 3 != 0 else rng.randint(1, 8)
+        n = rng.randint(1, 18) if seed % 3 != 1 else rng.randint(1, 8)
+        min_hom = rng.choice([1, 4, 10, 19])
+        n_shared = rng.randint(0, 4)
+        nodes: dict[str, str] = {}
+        for k in range(n_shared):
+            nodes[f"S{k}"] = make_complex_seq(rng.randint(2, 12), seed * 100 + k)
+        r_steps: list[Step] = []
+        q_steps: list[Step] = []
+        for i in range(m):
+            if n_shared and rng.random() < 0.35:
+                r_steps.append(Step(f"S{rng.randrange(n_shared)}", rng.choice(["+", "-"])))
+            else:
+                nid = f"R{i}"
+                nodes[nid] = make_complex_seq(rng.randint(1, 12), seed * 1000 + i)
+                r_steps.append(Step(nid, "+"))
+        for j in range(n):
+            if n_shared and rng.random() < 0.35:
+                q_steps.append(Step(f"S{rng.randrange(n_shared)}", rng.choice(["+", "-"])))
+            else:
+                nid = f"Q{j}"
+                nodes[nid] = make_complex_seq(rng.randint(1, 12), seed * 2000 + j)
+                q_steps.append(Step(nid, "+"))
+
+        prob = WindowProblem(tuple(r_steps), tuple(q_steps), nodes, 1, 100)
+        ref_lens, ref_cum = _cum_bp_for_steps(prob.ref_steps, nodes)
+        q_lens, q_cum = _cum_bp_for_steps(prob.branch_steps, nodes)
+        b_bits, q_bits = _build_step_bitmasks(prob.ref_steps, prob.branch_steps)
+
+        n_rects = rng.randint(1, max(2, min(40, m * n)))
+        rects: set[tuple[int, int, int, int]] = set()
+        for _ in range(n_rects):
+            bl = rng.randrange(m)
+            bh = rng.randint(bl + 1, m)
+            ql = rng.randrange(n)
+            qh = rng.randint(ql + 1, n)
+            rects.add((bl, bh, ql, qh))
+        if m >= 3 and n >= 3:
+            # Force nested + boundary-sharing rects to exercise Pareto domination.
+            rects.add((0, 3, 0, 3))
+            rects.add((1, 2, 1, 2))
+            rects.add((1, 3, 1, 2))
+            rects.add((0, 2, 1, 3))
+
+        # Test reach3=None (both unrestricted and tight budget).
+        brute_no = _brute_expand_oracle(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, None)
+        got_no, _, fb_no = _expand_homolog_candidates(
+            rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, None, 100_000,
+        )
+        assert fb_no is None, f"seed={seed} unexpected fb={fb_no}"
+        assert got_no == brute_no, f"seed={seed} no-reach3 mismatch: got={len(got_no)} vs brute={len(brute_no)}"
+
+        if brute_no:
+            tight = max(0, len(brute_no) // 2)
+            got_t, _, fb_t = _expand_homolog_candidates(
+                rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, None, tight,
+            )
+            assert fb_t == f"homolog_pair_limit({tight + 1}>{tight})"
+            assert got_t == set()
+
+        # Test real reach3 from _compute_s123_reachability AND multi-bucket synthetic reach3.
+        real_r3 = _compute_s123_reachability(prob, ref_lens, q_lens, {}, 32_768, 26_000)
+        if real_r3 is not None:
+            brute_r3 = _brute_expand_oracle(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, real_r3)
+            got_r3, _, fb_r3 = _expand_homolog_candidates(
+                rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, real_r3, 100_000,
+            )
+            assert fb_r3 is None
+            assert got_r3 == brute_r3, f"seed={seed} real-reach3 mismatch"
+            if brute_r3:
+                tight = len(brute_r3) - 1
+                _, _, fb_rt = _expand_homolog_candidates(
+                    rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, real_r3, tight,
+                )
+                assert fb_rt == f"homolog_pair_limit({tight + 1}>{tight})"
+
+        # Multi-bucket admissible reach3 obeying dS2<=min(dr,dq) and dS1+dS3<=dr+dq.
+        best_s2 = max(0, min(ref_cum[m], q_cum[n]) - min_hom * 2)
+        syn_best3 = (2 * best_s2, best_s2, 0)
+        n_cols = n + 1
+        syn_fwd: dict[int, tuple[int, int, int]] = {}
+        syn_bwd: dict[int, tuple[int, int, int]] = {}
+        for i1 in range(m + 1):
+            for j1 in range(n + 1):
+                if rng.random() < 0.45:
+                    s2_f = min(best_s2, ref_cum[i1], q_cum[j1])
+                    syn_fwd[i1 * n_cols + j1] = (rng.choice([2 * s2_f, 0]), s2_f, 0)
+        for i2 in range(m + 1):
+            for j2 in range(n + 1):
+                if rng.random() < 0.45:
+                    f3_pick = rng.choice(list(syn_fwd.values())) if syn_fwd else (0, 0, 0)
+                    rem_b = (syn_best3[0] - f3_pick[0], syn_best3[1] - f3_pick[1], syn_best3[2] - f3_pick[2])
+                    if (
+                        0 <= rem_b[1] <= min(ref_cum[m] - ref_cum[i2], q_cum[n] - q_cum[j2])
+                        and rem_b[0] + rem_b[2] <= (ref_cum[m] - ref_cum[i2]) + (q_cum[n] - q_cum[j2])
+                    ):
+                        syn_bwd[i2 * n_cols + j2] = rem_b
+        syn_r3 = (syn_best3, syn_fwd, syn_bwd)
+        brute_syn = _brute_expand_oracle(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, syn_r3)
+        got_syn, _, fb_syn = _expand_homolog_candidates(
+            rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom, syn_r3, 100_000,
+        )
+        assert fb_syn is None
+        assert got_syn == brute_syn, f"seed={seed} syn-reach3 mismatch"
+
+    # Real-data hang regression 1: m=16, n=2500 with zero-slack best3 == ref_bp -> instant empty set.
+    s_nids = [f"S_{k}" for k in range(16)]
+    q_long_nids = [s_nids[0]] + [f"QL_{k}" for k in range(2484)] + s_nids[1:]
+    n_hang1 = {nid: "AC" if idx % 2 else "TG" for idx, nid in enumerate(s_nids)}
+    for k in range(2484):
+        n_hang1[f"QL_{k}"] = "AT"
+    p_hang1 = WindowProblem(_mk_steps(s_nids), _mk_steps(q_long_nids), n_hang1, 1, 100)
+    r_lens1, r_cum1 = _cum_bp_for_steps(p_hang1.ref_steps, n_hang1)
+    q_lens1, q_cum1 = _cum_bp_for_steps(p_hang1.branch_steps, n_hang1)
+    b1, q1 = _build_step_bitmasks(p_hang1.ref_steps, p_hang1.branch_steps)
+    r3_1 = _compute_s123_reachability(p_hang1, r_lens1, q_lens1, {}, 32_768, 26_000)
+    assert r3_1 is not None
+    rects1 = {(0, 10, k, k + 10) for k in range(100, 125)}
+    t_h1 = time.perf_counter()
+    c1, _, fb1 = _expand_homolog_via_reach3(rects1, 16, 2500, r_cum1, q_cum1, b1, q1, 19, r3_1, 300_000)
+    assert (time.perf_counter() - t_h1) < 0.05
+    assert fb1 is None and c1 == set()
+    t_c1 = time.perf_counter()
+    core_h1 = solve_window_core(p_hang1)
+    assert (time.perf_counter() - t_c1) < 0.5
+    assert core_h1.solve_status == "complete"
+
+    # Real-data hang regression 2: m=320, n=60 non-trivial reach3 + 2000 rects matches brute oracle in <0.2s.
+    r_cum2 = list(range(0, 321 * 12, 12))
+    q_cum2 = list(range(0, 61 * 8, 8))
+    b2 = [1 if i % 40 == 5 else 0 for i in range(320)]
+    q2 = [1 if j == 30 else 0 for j in range(60)]
+    best3_2 = (80, 40, 0)
+    fwd2: dict[int, tuple[int, int, int]] = {}
+    bwd2: dict[int, tuple[int, int, int]] = {}
+    n_cols2 = 61
+    for i1 in range(0, 120, 15):
+        for j1 in range(0, 20, 4):
+            fwd2[i1 * n_cols2 + j1] = (40, 20, 0) if i1 % 30 == 0 else (20, 10, 0)
+    for i2 in range(200, 321, 15):
+        for j2 in range(40, 61, 4):
+            bwd2[i2 * n_cols2 + j2] = (40, 20, 0) if i2 % 30 == 20 else (60, 30, 0)
+    rects2: set[tuple[int, int, int, int]] = set()
+    for r_i in range(2000):
+        bl = 20 + (r_i * 7) % 250
+        ql = 4 + (r_i * 3) % 48
+        rects2.add((bl, min(320, bl + 1 + (r_i % 5)), ql, min(60, ql + 1 + (r_i % 4))))
+    r3_2 = (best3_2, fwd2, bwd2)
+    t_h2 = time.perf_counter()
+    got_2, _, fb_2 = _expand_homolog_via_reach3(rects2, 320, 60, r_cum2, q_cum2, b2, q2, 19, r3_2, 300_000)
+    dt_h2 = time.perf_counter() - t_h2
+    assert dt_h2 < 0.2, f"m320_n60 reach3 took {dt_h2:.3f}s"
+    assert fb_2 is None
+    # Verify sampled + structural parity against explicit endpoint enumeration.
+    n_active_f = len(fwd2)
+    n_active_b = len(bwd2)
+    assert n_active_f > 0 and n_active_b > 0
+    for i1, i2, j1, j2 in list(got_2)[:25]:
+        assert r_cum2[i2] - r_cum2[i1] >= 19 and q_cum2[j2] - q_cum2[j1] >= 19
+        f3, b3 = fwd2[i1 * n_cols2 + j1], bwd2[i2 * n_cols2 + j2]
+        assert (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) == best3_2
+        assert any(i1 <= bl and bh <= i2 and j1 <= ql and qh <= j2 for bl, bh, ql, qh in rects2)
+    valid_rects = [(bl, bh, ql, qh) for bl, bh, ql, qh in rects2 if not (bl <= 5 < bh and ql <= 30 < qh)]
+    for cell_f, f3 in fwd2.items():
+        i1, j1 = divmod(cell_f, n_cols2)
+        for cell_b, b3 in bwd2.items():
+            i2, j2 = divmod(cell_b, n_cols2)
+            if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3_2:
+                continue
+            if i2 <= i1 or j2 <= j1 or r_cum2[i2] - r_cum2[i1] < 19 or q_cum2[j2] - q_cum2[j1] < 19:
+                continue
+            if any(i1 <= k < i2 for k in (5, 45, 85, 125, 165, 205, 245, 285)) and j1 <= 30 < j2:
+                assert (i1, i2, j1, j2) not in got_2
+            elif any(i1 <= bl and bh <= i2 and j1 <= ql and qh <= j2 for bl, bh, ql, qh in valid_rects):
+                assert (i1, i2, j1, j2) in got_2
+
+    # Real-data hang regression 3: m=1, n=1044 with 853 rects (reach3=None) fails closed in <0.05s.
+    r_cum3 = [0, 24406]
+    q_cum3 = list(range(0, 1045 * 14, 14))
+    b3_bits = [0]
+    q3_bits = [0] * 1044
+    rects3 = {(0, 1, j, j + 1) for j in range(50, 903)}
+    t_h3 = time.perf_counter()
+    c3, _, fb3 = _expand_homolog_candidates(rects3, 1, 1044, r_cum3, q_cum3, b3_bits, q3_bits, 19, None, 300_000)
+    assert (time.perf_counter() - t_h3) < 0.05
+    assert fb3 == "homolog_pair_limit(300001>300000)" and c3 == set()

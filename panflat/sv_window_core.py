@@ -911,97 +911,460 @@ def _find_disjoint_kmer_rects(
     return rects
 
 
+def _pareto_from_pairs(vl_min_vh: dict[int, int]) -> list[tuple[int, int]]:
+    """Return strictly increasing `(vl, vh)` Pareto frontier pairs from `{vl: min_vh}`."""
+    desc = sorted((-vl, vh) for vl, vh in vl_min_vh.items())
+    rev_out: list[tuple[int, int]] = []
+    best_vh = 1 << 60
+    for neg_vl, vh in desc:
+        if vh < best_vh:
+            best_vh = vh
+            rev_out.append((-neg_vl, vh))
+    rev_out.reverse()
+    return rev_out
+
+
+def _attach_pareto_masks(
+    pairs: Sequence[tuple[int, int]], v_bits: Sequence[int], vm_cache: dict[tuple[int, int], int],
+) -> list[tuple[int, int, int]]:
+    """Attach cached bitmask `_span_bitmask(v_bits, vl, vh)` to Pareto pairs."""
+    out: list[tuple[int, int, int]] = []
+    for vl, vh in pairs:
+        vm = vm_cache.get((vl, vh))
+        if vm is None:
+            vm = _span_bitmask(v_bits, vl, vh)
+            vm_cache[(vl, vh)] = vm
+        out.append((vl, vh, vm))
+    return out
+
+
+def _merge_pareto(
+    a: list[tuple[int, int, int]], b: list[tuple[int, int, int]], u_nm: int = 0,
+) -> list[tuple[int, int, int]]:
+    """O(|a|+|b|) Pareto merge keeping entries with `(vm & u_nm) == 0`."""
+    if not u_nm:
+        if not a:
+            return b
+        if not b:
+            return a
+    rev_out: list[tuple[int, int, int]] = []
+    ia, ib, best_vh = len(a) - 1, len(b) - 1, 1 << 60
+    while ia >= 0 or ib >= 0:
+        if u_nm:
+            while ia >= 0 and (a[ia][2] & u_nm) != 0:
+                ia -= 1
+            while ib >= 0 and (b[ib][2] & u_nm) != 0:
+                ib -= 1
+            if ia < 0 and ib < 0:
+                break
+        if ib < 0 or (ia >= 0 and (a[ia][0] > b[ib][0] or (a[ia][0] == b[ib][0] and a[ia][1] <= b[ib][1]))):
+            vl, vh, vm = a[ia]
+            ia -= 1
+        else:
+            vl, vh, vm = b[ib]
+            ib -= 1
+        if vh < best_vh:
+            best_vh = vh
+            rev_out.append((vl, vh, vm))
+    rev_out.reverse()
+    return rev_out
+
+
+def _precompute_v_min_bp(v_cum: Sequence[int], min_hom_bp: int) -> list[int]:
+    """Return smallest `v2 > v1` with `v_cum[v2] - v_cum[v1] >= min_hom_bp`, else `b_len + 1`."""
+    b_len = len(v_cum) - 1
+    out = [b_len + 1] * b_len
+    v2 = 1
+    for v1 in range(b_len):
+        if v2 <= v1:
+            v2 = v1 + 1
+        target = v_cum[v1] + min_hom_bp
+        while v2 <= b_len and v_cum[v2] < target:
+            v2 += 1
+        out[v1] = v2
+    return out
+
+
+def _nz_sparse(bits: Sequence[int]) -> tuple[list[int], list[int]]:
+    """Extract sparse `(positions, masks)` for non-zero entries in `bits`."""
+    pos: list[int] = []
+    vals: list[int] = []
+    for idx, bm in enumerate(bits):
+        if bm:
+            pos.append(idx)
+            vals.append(bm)
+    return pos, vals
+
+
+def _build_u_snaps(
+    u1_vals: Sequence[int], u2_vals: Sequence[int], a_len: int,
+) -> tuple[list[int], list[int]]:
+    """Build `u1_snap[ul]` (largest idx with `U1[idx] <= ul`) and `u2_snap[uh]` (smallest idx with `U2[idx] >= uh`)."""
+    u1_snap = [-1] * (a_len + 1)
+    idx, n1 = -1, len(u1_vals)
+    for ul in range(a_len + 1):
+        while idx + 1 < n1 and u1_vals[idx + 1] <= ul:
+            idx += 1
+        u1_snap[ul] = idx
+    u2_snap = [len(u2_vals)] * (a_len + 1)
+    idx, n2 = 0, len(u2_vals)
+    for uh in range(a_len + 1):
+        while idx < n2 and u2_vals[idx] < uh:
+            idx += 1
+        u2_snap[uh] = idx
+    return u1_snap, u2_snap
+
+
+def _build_pareto_by_u1(
+    rects: set[tuple[int, int, int, int]], swap: bool,
+    u1_snap: Sequence[int], u2_snap: Sequence[int], n_u2: int, v_bits: Sequence[int],
+) -> tuple[dict[int, dict[int, list[tuple[int, int, int]]]], bool]:
+    """Snap rects onto `(r_u1, r_u2)` and build deduplicated Pareto lists with cached `v_bits` masks."""
+    cell_min: dict[int, dict[int, dict[int, int]]] = {}
+    has_degen = False
+    for bl, bh, ql, qh in rects:
+        ul, uh, vl, vh = (ql, qh, bl, bh) if swap else (bl, bh, ql, qh)
+        r_u1, r_u2 = u1_snap[ul], u2_snap[uh]
+        if r_u1 < 0 or r_u2 >= n_u2:
+            continue
+        if uh <= ul:
+            has_degen = True
+        by_u2 = cell_min.get(r_u1)
+        if by_u2 is None:
+            cell_min[r_u1] = {r_u2: {vl: vh}}
+            continue
+        vl_map = by_u2.get(r_u2)
+        if vl_map is None:
+            by_u2[r_u2] = {vl: vh}
+        elif vl not in vl_map or vh < vl_map[vl]:
+            vl_map[vl] = vh
+    vm_cache: dict[tuple[int, int], int] = {}
+    out: dict[int, dict[int, list[tuple[int, int, int]]]] = {}
+    for r_u1, by_u2 in cell_min.items():
+        out_u2: dict[int, list[tuple[int, int, int]]] = {}
+        for r_u2, vl_map in by_u2.items():
+            out_u2[r_u2] = _attach_pareto_masks(_pareto_from_pairs(vl_map), v_bits, vm_cache)
+        out[r_u1] = out_u2
+    return out, has_degen
+
+
+def _filter_reach3_tables(
+    reach3: tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]],
+    m: int, n: int, ref_cum: Sequence[int], q_cum: Sequence[int], min_hom_bp: int,
+) -> tuple[
+    bool, list[int], list[int],
+    list[dict[tuple[int, int, int], list[int]]],
+    list[dict[tuple[int, int, int], list[int]]],
+] | None:
+    """Apply Theorem 1 slack guard and axis-ordered `fwd3`/`bwd3` score-bucket grouping."""
+    best3, fwd3, bwd3 = reach3
+    if (
+        best3[1] > ref_cum[m] - min_hom_bp
+        or best3[1] > q_cum[n] - min_hom_bp
+        or best3[0] + best3[2] > ref_cum[m] + q_cum[n] - 2 * min_hom_bp
+    ):
+        return None
+    n_cols = n + 1
+    f_raw: list[tuple[int, int, tuple[int, int, int]]] = []
+    f_scores: set[tuple[int, int, int]] = set()
+    for cell, f3 in fwd3.items():
+        i1, j1 = divmod(cell, n_cols)
+        if i1 < m and j1 < n and ref_cum[m] - ref_cum[i1] >= min_hom_bp and q_cum[n] - q_cum[j1] >= min_hom_bp:
+            f_raw.append((i1, j1, f3))
+            f_scores.add(f3)
+    if not f_raw:
+        return None
+    b_pts: list[tuple[int, int, tuple[int, int, int]]] = []
+    b_scores: set[tuple[int, int, int]] = set()
+    b_rows: set[int] = set()
+    b_cols: set[int] = set()
+    for cell, b3 in bwd3.items():
+        i2, j2 = divmod(cell, n_cols)
+        if i2 > 0 and j2 > 0 and ref_cum[i2] >= min_hom_bp and q_cum[j2] >= min_hom_bp:
+            if (best3[0] - b3[0], best3[1] - b3[1], best3[2] - b3[2]) in f_scores:
+                b_pts.append((i2, j2, b3))
+                b_scores.add(b3)
+                b_rows.add(i2)
+                b_cols.add(j2)
+    if not b_pts:
+        return None
+    f_pts: list[tuple[int, int, tuple[int, int, int]]] = []
+    f_rows: set[int] = set()
+    f_cols: set[int] = set()
+    for i1, j1, f3 in f_raw:
+        if (best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2]) in b_scores:
+            f_pts.append((i1, j1, f3))
+            f_rows.add(i1)
+            f_cols.add(j1)
+    if not f_pts:
+        return None
+    swap = (len(f_cols) * len(b_cols)) < (len(f_rows) * len(b_rows))
+    u1_vals = sorted(f_cols if swap else f_rows)
+    u2_vals = sorted(b_cols if swap else b_rows)
+    u1_idx_map = {u: idx for idx, u in enumerate(u1_vals)}
+    u2_idx_map = {u: idx for idx, u in enumerate(u2_vals)}
+    fwd_by_u: list[dict[tuple[int, int, int], list[int]]] = [collections.defaultdict(list) for _ in u1_vals]
+    bwd_by_u: list[dict[tuple[int, int, int], list[int]]] = [collections.defaultdict(list) for _ in u2_vals]
+    for i1, j1, f3 in f_pts:
+        u1, v1 = (j1, i1) if swap else (i1, j1)
+        fwd_by_u[u1_idx_map[u1]][f3].append(v1)
+    for bucket in fwd_by_u:
+        for v_lst in bucket.values():
+            v_lst.sort()
+    for i2, j2, b3 in b_pts:
+        u2, v2 = (j2, i2) if swap else (i2, j2)
+        bwd_by_u[u2_idx_map[u2]][b3].append(v2)
+    for bucket in bwd_by_u:
+        for v_lst in bucket.values():
+            v_lst.sort()
+    return swap, u1_vals, u2_vals, fwd_by_u, bwd_by_u
+
+
+def _scan_reach3_v_spans(
+    u1: int, u2: int, v1_list: list[int], v2_list: list[int], cur_p: list[tuple[int, int, int]],
+    u_nm: int, v_nz_pos: list[int], v_nz_bits: list[int], v_min_bp: list[int],
+    b_len: int, max_pair_checks: int, total: int,
+    spans: list[tuple[int, int, int, list[int], int, int]],
+) -> tuple[int, bool]:
+    """Two-pointer Pareto + conflict-jump scan for one `(u1, u2)` score-bucket pair."""
+    n_p, n_v2, n_vnz, n_v1 = len(cur_p), len(v2_list), len(v_nz_pos), len(v1_list)
+    p_idx, vi = 0, 0
+    c_idx = bisect.bisect_left(v_nz_pos, v1_list[0]) if (u_nm and n_vnz) else n_vnz
+    while vi < n_v1:
+        v1 = v1_list[vi]
+        min_bp = v_min_bp[v1]
+        if min_bp > b_len:
+            break
+        while p_idx < n_p and cur_p[p_idx][0] < v1:
+            p_idx += 1
+        if p_idx >= n_p:
+            break
+        lo_v2 = cur_p[p_idx][1]
+        if min_bp > lo_v2:
+            lo_v2 = min_bp
+        if u_nm and c_idx < n_vnz:
+            while c_idx < n_vnz and (v_nz_pos[c_idx] < v1 or (v_nz_bits[c_idx] & u_nm) == 0):
+                c_idx += 1
+            hi_v2 = v_nz_pos[c_idx] if c_idx < n_vnz else b_len
+        else:
+            hi_v2 = b_len
+        if lo_v2 > hi_v2:
+            if hi_v2 >= b_len:
+                break
+            vi = bisect.bisect_left(v1_list, hi_v2 + 1, vi + 1)
+            continue
+        l_idx = bisect.bisect_left(v2_list, lo_v2)
+        if l_idx >= n_v2:
+            break
+        r_idx = bisect.bisect_right(v2_list, hi_v2, l_idx)
+        if r_idx > l_idx:
+            cnt = r_idx - l_idx
+            if total + cnt > max_pair_checks:
+                return total + cnt, True
+            total += cnt
+            spans.append((u1, u2, v1, v2_list, l_idx, r_idx))
+        vi += 1
+    return total, False
+
+
 def _expand_homolog_via_reach3(
     rects: set[tuple[int, int, int, int]], m: int, n: int,
     ref_cum: Sequence[int], q_cum: Sequence[int], b_bits: Sequence[int], q_bits: Sequence[int],
     min_hom_bp: int, reach3: tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]],
     max_pair_checks: int,
 ) -> tuple[set[tuple[int, int, int, int]], int, str | None]:
-    """Expand `rects` pruned by exact 1-mode `(S1, S2, S3)` reachability."""
-    best3, fwd3, bwd3 = reach3
-    n_cols = n + 1
-    by_b3: dict[tuple[int, int, int], list[tuple[int, int]]] = collections.defaultdict(list)
-    for cell, b3 in bwd3.items():
-        by_b3[b3].append(divmod(cell, n_cols))
-    est_join = sum(
-        len(by_b3.get((best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2]), ()))
-        for f3 in fwd3.values()
-    )
-    cands: set[tuple[int, int, int, int]] = set()
-    if est_join <= max(len(rects) * 4, 256):
-        rects_by_bl: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
-        for bl, bh, ql, qh in rects:
-            rects_by_bl[bl].append((bh, ql, qh))
-        for cell, f3 in fwd3.items():
-            i1, j1 = divmod(cell, n_cols)
-            req = (best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2])
-            for i2, j2 in by_b3.get(req, ()):
-                if i2 <= i1 or j2 <= j1 or ref_cum[i2] - ref_cum[i1] < min_hom_bp or q_cum[j2] - q_cum[j1] < min_hom_bp:
-                    continue
-                b_nm = _span_bitmask(b_bits, i1, i2)
-                if (b_nm & _span_bitmask(q_bits, j1, j2)) != 0:
-                    continue
-                if any(bh <= i2 and j1 <= ql and qh <= j2 for bl in range(i1, i2) for bh, ql, qh in rects_by_bl.get(bl, ())):
-                    cands.add((i1, i2, j1, j2))
-                    if len(cands) > max_pair_checks:
-                        return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
-        return cands, len(cands), None
+    """Expand `rects` pruned by exact 1-mode `(S1, S2, S3)` reachability via Pareto sweep."""
+    if not rects:
+        return set(), 0, None
+    best3 = reach3[0]
+    filtered = _filter_reach3_tables(reach3, m, n, ref_cum, q_cum, min_hom_bp)
+    if filtered is None:
+        return set(), 0, None
+    swap, u1_vals, u2_vals, fwd_by_u, bwd_by_u = filtered
+    a_len, b_len = (n, m) if swap else (m, n)
+    u_cum, v_cum = (q_cum, ref_cum) if swap else (ref_cum, q_cum)
+    u_bits, v_bits = (q_bits, b_bits) if swap else (b_bits, q_bits)
+    u1_snap, u2_snap = _build_u_snaps(u1_vals, u2_vals, a_len)
+    by_u1, has_degen = _build_pareto_by_u1(rects, swap, u1_snap, u2_snap, len(u2_vals), v_bits)
+    if not by_u1:
+        return set(), 0, None
 
-    fwd_js: list[list[int]] = [[] for _ in range(m + 1)]
-    for cell in fwd3:
-        fi, fj = divmod(cell, n_cols)
-        fwd_js[fi].append(fj)
-    for lst in fwd_js:
-        lst.sort()
-    bwd_js: list[list[int]] = [[] for _ in range(m + 1)]
-    for cell in bwd3:
-        bi, bj = divmod(cell, n_cols)
-        bwd_js[bi].append(bj)
-    for lst in bwd_js:
-        lst.sort()
-    for bl, bh, ql, qh in sorted(rects):
-        rect_qm = _span_bitmask(q_bits, ql, qh)
-        b_left = _span_bitmask(b_bits, bl, bh)
-        for i1 in range(bl, -1, -1):
-            if i1 < bl:
-                b_left |= b_bits[i1]
-            if (b_left & rect_qm) != 0:
-                break
-            j1s = [j1 for j1 in fwd_js[i1] if j1 <= ql]
-            if not j1s:
+    v_min_bp = _precompute_v_min_bp(v_cum, min_hom_bp)
+    u_nz_pos, u_nz_bits = _nz_sparse(u_bits)
+    v_nz_pos, v_nz_bits = _nz_sparse(v_bits)
+    row_p: list[list[tuple[int, int, int]]] = [[] for _ in u2_vals]
+    spans: list[tuple[int, int, int, list[int], int, int]] = []
+    total, n_u2, n_u_nz = 0, len(u2_vals), len(u_nz_pos)
+
+    for u1_idx in range(len(u1_vals) - 1, -1, -1):
+        u1 = u1_vals[u1_idx]
+        for r_u2, cell_p in by_u1.get(u1_idx, {}).items():
+            row_p[r_u2] = _merge_pareto(row_p[r_u2], cell_p)
+        start_u2 = bisect.bisect_right(u2_vals, u1)
+        cur_p: list[tuple[int, int, int]] = []
+        if has_degen and start_u2 > 0:
+            for k in range(start_u2):
+                if row_p[k]:
+                    cur_p = _merge_pareto(cur_p, row_p[k])
+        u_nm, un_idx = 0, bisect.bisect_left(u_nz_pos, u1)
+        fwd_u = fwd_by_u[u1_idx]
+        for u2_idx in range(start_u2, n_u2):
+            u2 = u2_vals[u2_idx]
+            prev_nm = u_nm
+            while un_idx < n_u_nz and u_nz_pos[un_idx] < u2:
+                u_nm |= u_nz_bits[un_idx]
+                un_idx += 1
+            if u_nm != prev_nm and cur_p:
+                cur_p = [it for it in cur_p if (it[2] & u_nm) == 0]
+            if row_p[u2_idx]:
+                cur_p = _merge_pareto(cur_p, row_p[u2_idx], u_nm)
+            if not cur_p or u_cum[u2] - u_cum[u1] < min_hom_bp:
                 continue
-            b_nm = b_left
-            for i2 in range(bh, m + 1):
-                if i2 > bh:
-                    b_nm |= b_bits[i2 - 1]
-                if (b_nm & rect_qm) != 0:
-                    break
-                if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
-                    continue
-                j2s = [j2 for j2 in bwd_js[i2] if j2 >= qh]
-                if not j2s:
-                    continue
-                for j1 in j1s:
-                    if (b_nm & q_bits[j1]) != 0:
-                        continue
-                    f3 = fwd3[i1 * n_cols + j1]
-                    scan_k, disjoint = j1, True
-                    for j2 in j2s:
-                        while scan_k < j2:
-                            if (b_nm & q_bits[scan_k]) != 0:
-                                disjoint = False
-                                break
-                            scan_k += 1
-                        if not disjoint:
-                            break
-                        if q_cum[j2] - q_cum[j1] < min_hom_bp:
-                            continue
-                        b3 = bwd3[i2 * n_cols + j2]
-                        if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
-                            continue
-                        cands.add((i1, i2, j1, j2))
-                        if len(cands) > max_pair_checks:
-                            return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+            bwd_u = bwd_by_u[u2_idx]
+            if len(fwd_u) <= len(bwd_u):
+                for f3, v1_list in fwd_u.items():
+                    v2_list = bwd_u.get((best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2]))
+                    if v2_list is not None:
+                        total, over = _scan_reach3_v_spans(
+                            u1, u2, v1_list, v2_list, cur_p, u_nm, v_nz_pos, v_nz_bits,
+                            v_min_bp, b_len, max_pair_checks, total, spans,
+                        )
+                        if over:
+                            return set(), max_pair_checks + 1, f"homolog_pair_limit({max_pair_checks + 1}>{max_pair_checks})"
+            else:
+                for b3, v2_list in bwd_u.items():
+                    v1_list = fwd_u.get((best3[0] - b3[0], best3[1] - b3[1], best3[2] - b3[2]))
+                    if v1_list is not None:
+                        total, over = _scan_reach3_v_spans(
+                            u1, u2, v1_list, v2_list, cur_p, u_nm, v_nz_pos, v_nz_bits,
+                            v_min_bp, b_len, max_pair_checks, total, spans,
+                        )
+                        if over:
+                            return set(), max_pair_checks + 1, f"homolog_pair_limit({max_pair_checks + 1}>{max_pair_checks})"
+
+    cands: set[tuple[int, int, int, int]] = set()
+    if swap:
+        for u1, u2, v1, v2_list, l_idx, r_idx in spans:
+            for k in range(l_idx, r_idx):
+                cands.add((v1, v2_list[k], u1, u2))
+    else:
+        for u1, u2, v1, v2_list, l_idx, r_idx in spans:
+            for k in range(l_idx, r_idx):
+                cands.add((u1, u2, v1, v2_list[k]))
+    return cands, len(cands), None
+
+
+def _scan_noreach3_v_spans(
+    u1: int, u2: int, cur_p: list[tuple[int, int, int]], u_nm: int,
+    v_nz_pos: list[int], v_nz_bits: list[int], v_min_bp: list[int],
+    b_len: int, max_pair_checks: int, total: int,
+    spans: list[tuple[int, int, int, int, int]],
+) -> tuple[int, bool]:
+    """Two-pointer Pareto + conflict-jump scan for one `(u1, u2)` with `reach3=None`."""
+    n_p, n_vnz = len(cur_p), len(v_nz_pos)
+    p_idx, c_idx, v1 = 0, 0, 0
+    max_v1 = cur_p[-1][0]
+    if max_v1 >= b_len:
+        max_v1 = b_len - 1
+    while v1 <= max_v1:
+        min_bp = v_min_bp[v1]
+        if min_bp > b_len:
+            break
+        while p_idx < n_p and cur_p[p_idx][0] < v1:
+            p_idx += 1
+        if p_idx >= n_p:
+            break
+        lo_v2 = cur_p[p_idx][1]
+        if min_bp > lo_v2:
+            lo_v2 = min_bp
+        if u_nm and c_idx < n_vnz:
+            while c_idx < n_vnz and (v_nz_pos[c_idx] < v1 or (v_nz_bits[c_idx] & u_nm) == 0):
+                c_idx += 1
+            hi_v2 = v_nz_pos[c_idx] if c_idx < n_vnz else b_len
+        else:
+            hi_v2 = b_len
+        if lo_v2 > hi_v2:
+            if hi_v2 >= b_len:
+                break
+            v1 = hi_v2 + 1
+            continue
+        cnt = hi_v2 - lo_v2 + 1
+        if total + cnt > max_pair_checks:
+            return total + cnt, True
+        total += cnt
+        spans.append((u1, u2, v1, lo_v2, hi_v2))
+        v1 += 1
+    return total, False
+
+
+def _expand_homolog_rects_no_reach3(
+    rects: set[tuple[int, int, int, int]], m: int, n: int,
+    ref_cum: Sequence[int], q_cum: Sequence[int], b_bits: Sequence[int], q_bits: Sequence[int],
+    min_hom_bp: int, max_pair_checks: int,
+) -> tuple[set[tuple[int, int, int, int]], int, str | None]:
+    """Expand `rects` without reach3 using axis-ordered Pareto frontier sweep."""
+    swap = n < m
+    a_len, b_len = (n, m) if swap else (m, n)
+    u_cum, v_cum = (q_cum, ref_cum) if swap else (ref_cum, q_cum)
+    u_bits, v_bits = (q_bits, b_bits) if swap else (b_bits, q_bits)
+    if not rects or u_cum[a_len] < min_hom_bp or v_cum[b_len] < min_hom_bp:
+        return set(), 0, None
+    cell_min: dict[int, dict[int, dict[int, int]]] = {}
+    for bl, bh, ql, qh in rects:
+        ul, uh, vl, vh = (ql, qh, bl, bh) if swap else (bl, bh, ql, qh)
+        by_u2 = cell_min.get(ul)
+        if by_u2 is None:
+            cell_min[ul] = {uh: {vl: vh}}
+            continue
+        vl_map = by_u2.get(uh)
+        if vl_map is None:
+            by_u2[uh] = {vl: vh}
+        elif vl not in vl_map or vh < vl_map[vl]:
+            vl_map[vl] = vh
+    vm_cache: dict[tuple[int, int], int] = {}
+    by_u1: dict[int, dict[int, list[tuple[int, int, int]]]] = {}
+    for ul, by_u2 in cell_min.items():
+        by_u1[ul] = {uh: _attach_pareto_masks(_pareto_from_pairs(vl_map), v_bits, vm_cache) for uh, vl_map in by_u2.items()}
+
+    v_min_bp = _precompute_v_min_bp(v_cum, min_hom_bp)
+    v_nz_pos, v_nz_bits = _nz_sparse(v_bits)
+    row_p: list[list[tuple[int, int, int]]] = [[] for _ in range(a_len + 1)]
+    spans: list[tuple[int, int, int, int, int]] = []
+    total = 0
+    for u1 in range(a_len - 1, -1, -1):
+        for uh, cell_p in by_u1.get(u1, {}).items():
+            row_p[uh] = _merge_pareto(row_p[uh], cell_p)
+        if u_cum[a_len] - u_cum[u1] < min_hom_bp:
+            continue
+        cur_p: list[tuple[int, int, int]] = row_p[u1] if row_p[u1] else []
+        u_nm = 0
+        for u2 in range(u1 + 1, a_len + 1):
+            step_b = u_bits[u2 - 1]
+            if step_b:
+                new_nm = u_nm | step_b
+                if new_nm != u_nm:
+                    u_nm = new_nm
+                    if cur_p:
+                        cur_p = [it for it in cur_p if (it[2] & u_nm) == 0]
+            if row_p[u2]:
+                cur_p = _merge_pareto(cur_p, row_p[u2], u_nm)
+            if not cur_p or u_cum[u2] - u_cum[u1] < min_hom_bp:
+                continue
+            total, over = _scan_noreach3_v_spans(
+                u1, u2, cur_p, u_nm, v_nz_pos, v_nz_bits, v_min_bp, b_len, max_pair_checks, total, spans,
+            )
+            if over:
+                return set(), max_pair_checks + 1, f"homolog_pair_limit({max_pair_checks + 1}>{max_pair_checks})"
+
+    cands: set[tuple[int, int, int, int]] = set()
+    if swap:
+        for u1, u2, v1, lo_v2, hi_v2 in spans:
+            for v2 in range(lo_v2, hi_v2 + 1):
+                cands.add((v1, v2, u1, u2))
+    else:
+        for u1, u2, v1, lo_v2, hi_v2 in spans:
+            for v2 in range(lo_v2, hi_v2 + 1):
+                cands.add((u1, u2, v1, v2))
     return cands, len(cands), None
 
 
@@ -1012,8 +1375,8 @@ def _expand_homolog_candidates(
     max_pair_checks: int,
 ) -> tuple[set[tuple[int, int, int, int]], int, str | None]:
     """Expand hit rectangles (or all disjoint spans when fallback) into candidate `(i1, i2, j1, j2)` tuples."""
-    cands: set[tuple[int, int, int, int]] = set()
     if rects is None:
+        cands: set[tuple[int, int, int, int]] = set()
         pair_checks = 0
         for i1 in range(m):
             b_nm = 0
@@ -1034,37 +1397,9 @@ def _expand_homolog_candidates(
                             return cands, pair_checks, f"homolog_pair_limit({pair_checks}>{max_pair_checks})"
                         cands.add((i1, i2, j1, j2))
         return cands, pair_checks, None
-
     if reach3 is not None:
         return _expand_homolog_via_reach3(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom_bp, reach3, max_pair_checks)
-
-    for bl, bh, ql, qh in sorted(rects):
-        rect_qm = _span_bitmask(q_bits, ql, qh)
-        b_left = _span_bitmask(b_bits, bl, bh)
-        for i1 in range(bl, -1, -1):
-            if i1 < bl:
-                b_left |= b_bits[i1]
-            if (b_left & rect_qm) != 0:
-                break
-            b_nm = b_left
-            for i2 in range(bh, m + 1):
-                if i2 > bh:
-                    b_nm |= b_bits[i2 - 1]
-                if (b_nm & rect_qm) != 0:
-                    break
-                if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
-                    continue
-                for j1 in range(ql, -1, -1):
-                    if (b_nm & q_bits[j1]) != 0:
-                        break
-                    for j2 in range(qh, n + 1):
-                        if j2 > qh and (b_nm & q_bits[j2 - 1]) != 0:
-                            break
-                        if q_cum[j2] - q_cum[j1] >= min_hom_bp:
-                            cands.add((i1, i2, j1, j2))
-                            if len(cands) > max_pair_checks:
-                                return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
-    return cands, len(cands), None
+    return _expand_homolog_rects_no_reach3(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom_bp, max_pair_checks)
 
 
 def _exceeds_homolog_align_budget(
@@ -1073,7 +1408,7 @@ def _exceeds_homolog_align_budget(
 ) -> int | None:
     """Return exceeded alignment count (>max_align_calls) before initializing aligners."""
     seen: set[tuple[str, str]] = set()
-    for i1, i2, j1, j2 in sorted(cands):
+    for i1, i2, j1, j2 in cands:
         bs0, be0, qs0, qe0 = ref_cum[i1], ref_cum[i2], q_cum[j1], q_cum[j2]
         if be0 <= bs0 or qe0 <= qs0:
             continue
