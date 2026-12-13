@@ -1136,6 +1136,7 @@ def _compute_homolog_blocks(
     # (e.g. 1x1 / 2x1 windows), skip index construction completely so zero auxiliary
     # k-mer memory is allocated before budget checks.
     n_nonident_pairs = 0
+    nonident_stop = max(4, min(16, cfg.max_homolog_align_calls))
     for i1 in range(m):
         for i2 in range(i1 + 1, m + 1):
             bs0_p, be0_p = ref_cum[i1], ref_cum[i2]
@@ -1159,6 +1160,14 @@ def _compute_homolog_blocks(
                     ):
                         continue
                     n_nonident_pairs += 1
+                    if n_nonident_pairs > nonident_stop:
+                        break
+                if n_nonident_pairs > nonident_stop:
+                    break
+            if n_nonident_pairs > nonident_stop:
+                break
+        if n_nonident_pairs > nonident_stop:
+            break
 
     # 2. Precompute fixed-width 256-bit shared pigeonhole k-mer Bloom signatures per slice
     use_kmer_mask = False
@@ -1357,26 +1366,28 @@ def _compute_homolog_blocks(
         cov_cache[ck] = res
         return res
 
-    edges: list[_TransitionEdge] = []
+    cand_pairs: list[tuple[int, int, int, int]] = []
+    seen_nonident_seqs: set[tuple[str, str]] = set()
     pair_checks = 0
     for i1 in range(m):
         for i2 in range(i1 + 1, m + 1):
-            b_total = ref_cum[i2] - ref_cum[i1]
+            bs0, be0 = ref_cum[i1], ref_cum[i2]
+            b_total = be0 - bs0
             if b_total < min_hom_bp:
                 continue
             b_nm = b_nid_mat[i1][i2]
             b_kb = b_kbit[i1][i2] if use_kmer_mask else -1
             if use_kmer_mask and b_kb == 0:
                 continue
-            first_b_len = ref_lens[i1]
-            last_b_start = b_total - ref_lens[i2 - 1]
+            b_seq = b_full[bs0:be0]
             for j1 in range(n):
                 if (b_nm & q_step_bits[j1]) != 0:
                     continue
                 for j2 in range(j1 + 1, n + 1):
                     if (b_nm & q_step_bits[j2 - 1]) != 0:
                         break
-                    q_total = q_cum[j2] - q_cum[j1]
+                    qs0, qe0 = q_cum[j1], q_cum[j2]
+                    q_total = qe0 - qs0
                     if q_total < min_hom_bp:
                         continue
                     if use_kmer_mask and (b_kb & q_kbit[j1][j2]) == 0:
@@ -1389,62 +1400,78 @@ def _compute_homolog_blocks(
                             dt_ms,
                             f"homolog_pair_limit({pair_checks}>{cfg.max_homolog_pair_checks})",
                         )
-                    ivs, cbp = _eval_cov(i1, i2, j1, j2)
-                    if budget_exceeded:
-                        dt_ms = (time.perf_counter() - t0) * 1000.0
-                        return (
-                            [],
-                            dt_ms,
-                            f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
-                        )
-                    if cbp < min_hom_bp:
-                        continue
-                    # Ref boundary tightness: first and last ref step in block must both have > 0 covered bp
-                    if not any(min(e, first_b_len) > s for s, e in ivs):
-                        continue
-                    if not any(e > max(s, last_b_start) for s, e in ivs):
-                        continue
-                    # Branch boundary tightness: dropping j1 or j2-1 must strictly reduce covered bp
-                    if j2 - j1 > 1:
-                        _, cbp_no_first = _eval_cov(i1, i2, j1 + 1, j2)
-                        if budget_exceeded:
+                    if b_total != q_total or b_seq != q_full[qs0:qe0]:
+                        seen_nonident_seqs.add((b_seq, q_full[qs0:qe0]))
+                        if len(seen_nonident_seqs) > cfg.max_homolog_align_calls:
                             dt_ms = (time.perf_counter() - t0) * 1000.0
                             return (
                                 [],
                                 dt_ms,
-                                f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
+                                f"homolog_align_limit({len(seen_nonident_seqs)}>{cfg.max_homolog_align_calls})",
                             )
-                        if cbp_no_first >= cbp:
-                            continue
-                        _, cbp_no_last = _eval_cov(i1, i2, j1, j2 - 1)
-                        if budget_exceeded:
-                            dt_ms = (time.perf_counter() - t0) * 1000.0
-                            return (
-                                [],
-                                dt_ms,
-                                f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
-                            )
-                        if cbp_no_last >= cbp:
-                            continue
-                    rem_rel = subtract_intervals([(0, b_total)], ivs)
-                    rem_abs = tuple(
-                        (bp0 + ref_cum[i1] + rs, bp0 + ref_cum[i1] + re)
-                        for rs, re in rem_rel
-                        if re > rs
-                    )
-                    n_pen = 1 + len(rem_abs)
-                    edges.append(
-                        _TransitionEdge(
-                            kind="HOMOLOG_BLOCK",
-                            i1=i1,
-                            i2=i2,
-                            j1=j1,
-                            j2=j2,
-                            base_score=(0, 0, 0, 2 * cbp, 0, -n_pen),
-                            hom_residual_dels_abs=rem_abs,
-                            hom_cov_bp=cbp,
-                        )
-                    )
+                    cand_pairs.append((i1, i2, j1, j2))
+
+    edges: list[_TransitionEdge] = []
+    for i1, i2, j1, j2 in cand_pairs:
+        b_total = ref_cum[i2] - ref_cum[i1]
+        first_b_len = ref_lens[i1]
+        last_b_start = b_total - ref_lens[i2 - 1]
+        ivs, cbp = _eval_cov(i1, i2, j1, j2)
+        if budget_exceeded:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                [],
+                dt_ms,
+                f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
+            )
+        if cbp < min_hom_bp:
+            continue
+        # Ref boundary tightness: first and last ref step in block must both have > 0 covered bp
+        if not any(min(e, first_b_len) > s for s, e in ivs):
+            continue
+        if not any(e > max(s, last_b_start) for s, e in ivs):
+            continue
+        # Branch boundary tightness: dropping j1 or j2-1 must strictly reduce covered bp
+        if j2 - j1 > 1:
+            _, cbp_no_first = _eval_cov(i1, i2, j1 + 1, j2)
+            if budget_exceeded:
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                return (
+                    [],
+                    dt_ms,
+                    f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
+                )
+            if cbp_no_first >= cbp:
+                continue
+            _, cbp_no_last = _eval_cov(i1, i2, j1, j2 - 1)
+            if budget_exceeded:
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                return (
+                    [],
+                    dt_ms,
+                    f"homolog_align_limit({align_calls}>{cfg.max_homolog_align_calls})",
+                )
+            if cbp_no_last >= cbp:
+                continue
+        rem_rel = subtract_intervals([(0, b_total)], ivs)
+        rem_abs = tuple(
+            (bp0 + ref_cum[i1] + rs, bp0 + ref_cum[i1] + re)
+            for rs, re in rem_rel
+            if re > rs
+        )
+        n_pen = 1 + len(rem_abs)
+        edges.append(
+            _TransitionEdge(
+                kind="HOMOLOG_BLOCK",
+                i1=i1,
+                i2=i2,
+                j1=j1,
+                j2=j2,
+                base_score=(0, 0, 0, 2 * cbp, 0, -n_pen),
+                hom_residual_dels_abs=rem_abs,
+                hom_cov_bp=cbp,
+            )
+        )
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     return edges, dt_ms, None

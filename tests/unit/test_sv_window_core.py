@@ -706,3 +706,82 @@ def test_fast_paths_empty_rotated_and_linear_q_run() -> None:
     ] == [(mid_rank, mid_rank + 2, 2, 3)]
     # Ensure partial match / complete preserves WindowCNVObservation fields cleanly
     assert isinstance(res_unsplit.unambiguous_cnvs[0], WindowCNVObservation)
+
+
+def test_homolog_budget_fast_fail_and_shared_bitmask_parity() -> None:
+    """Verify exact homolog_align_limit/homolog_pair_limit fast-fail and shared-only bitmasks."""
+    seed = make_complex_seq(20, 9101)
+    # 1. Mixed shared/private, all-private, and all-shared parity vs solve_window_dag (including seed_ok path).
+    n_mix = {
+        "S0": make_complex_seq(40, 9102),
+        "S1": seed + make_complex_seq(25, 9103),
+        "P0": make_complex_seq(12, 9104) + seed[:10],
+        "P1": seed[10:] + make_complex_seq(15, 9105),
+        "Q0": make_complex_seq(25, 9106),
+        "Q1": make_complex_seq(30, 9107),
+    }
+    cases = [
+        ("mixed", ("S0", "P0", "P1"), ("Q0", "S0")),
+        ("all_private", ("P0", "P1"), ("Q0", "Q1")),
+        ("all_shared", ("S0", "S1", "S0"), ("S1", "S0", "S0")),
+        ("hom_mixed", ("P0", "P1", "S0"), ("Q0", "S1", "S0")),
+    ]
+    for label, r_nids, q_nids in cases:
+        p = WindowProblem(_mk_steps(r_nids), _mk_steps(q_nids), n_mix, 1, 80)
+        _assert_core_matches_dag(solve_window_core(p), solve_window_dag(p), label)
+
+    # 2. PGGB-like 1-bp-node bubbles hitting >1024 unique non-identical spans must fail closed in <0.2s.
+    r40 = make_complex_seq(40, 9201)
+    r60 = make_complex_seq(60, 9202)
+    r120 = make_complex_seq(120, 9203)
+    n1 = {"Q0": make_complex_seq(10, 9204) + seed + make_complex_seq(10, 9205), "Q1": make_complex_seq(15, 9206)}
+    r120_nids = [f"r_{i}" for i in range(40)] + [f"s_{i}" for i in range(20)] + [f"t_{i}" for i in range(60)]
+    for i, base in enumerate(r40):
+        n1[f"r_{i}"] = base
+    for i, base in enumerate(seed):
+        n1[f"s_{i}"] = base
+    for i, base in enumerate(r120):
+        n1[f"t_{i}"] = base
+    p_120 = WindowProblem(_mk_steps(r120_nids), _mk_steps(("Q0", "Q1")), n1, 1, 80)
+    t_dag0 = time.perf_counter()
+    dag_120 = solve_window_dag(p_120)
+    assert (time.perf_counter() - t_dag0) < 0.25
+    assert dag_120.fallback_reason == "homolog_align_limit(1025>1024)"
+    t_core0 = time.perf_counter()
+    core_120 = solve_window_core(p_120)
+    assert (time.perf_counter() - t_core0) < 0.25
+    assert core_120.solve_status == "unresolved"
+    assert core_120.fallback_reason == "homolog_align_limit(1025>1024)"
+
+    for label, pre_len, post_len, q_nids in [
+        ("m188_n2", 45, 123, ("Q0", "Q1")),
+        ("m441_n1", 300, 121, ("Q0",)),
+    ]:
+        for i in range(pre_len):
+            n1.setdefault(f"rp_{i}", r120[i % len(r120)])
+        for i in range(post_len):
+            n1.setdefault(f"tp_{i}", r60[i % len(r60)])
+        r_nids = [f"rp_{i}" for i in range(pre_len)] + [f"s_{i}" for i in range(20)] + [f"tp_{i}" for i in range(post_len)]
+        prob_hi = WindowProblem(_mk_steps(r_nids), _mk_steps(q_nids), n1, 1, 80)
+        ts = time.perf_counter()
+        res_hi = solve_window_core(prob_hi)
+        assert (time.perf_counter() - ts) < 0.25, f"{label} slow"
+        assert res_hi.solve_status == "unresolved"
+        assert res_hi.fallback_reason == "homolog_align_limit(1025>1024)"
+
+    # 3. Huge asymmetric private-node bubble (m=1, n=1042 and m=2, n=1042) hits homolog_pair_limit in <0.5s.
+    n_priv = {"R5": "ACGTG", "R25": "AAAAA" + seed, "Qseed": "TTTTT" + seed + "CCCCC"}
+    for idx in range(1042):
+        n_priv[f"q_{idx}"] = "A" if idx % 2 == 0 else "C"
+    t_p0 = time.perf_counter()
+    res_p1 = solve_window_core(WindowProblem(_mk_steps(("R5",)), _mk_steps([f"q_{i}" for i in range(1042)]), n_priv, 1, 80))
+    assert (time.perf_counter() - t_p0) < 0.5
+    assert res_p1.solve_status == "unresolved"
+    assert res_p1.fallback_reason == "homolog_pair_limit(300001>300000)"
+
+    q_mid = [f"q_{i}" for i in range(520)] + ["Qseed"] + [f"q_{i}" for i in range(520, 1041)]
+    t_p2 = time.perf_counter()
+    res_p2 = solve_window_core(WindowProblem(_mk_steps(("R25", "R5")), _mk_steps(q_mid), n_priv, 1, 80))
+    assert (time.perf_counter() - t_p2) < 0.5
+    assert res_p2.solve_status == "unresolved"
+    assert res_p2.fallback_reason == "homolog_pair_limit(300001>300000)"

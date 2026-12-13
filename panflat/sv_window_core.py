@@ -813,14 +813,11 @@ def _compute_s123_reachability(
 def _build_step_bitmasks(
     ref_steps: Sequence[Step], branch_steps: Sequence[Step],
 ) -> tuple[list[int], list[int]]:
-    """Assign each node_id an integer bit and return `(b_step_bits, q_step_bits)`."""
-    nid_to_bit: dict[str, int] = {}
-    b_bits = [0] * len(ref_steps)
-    for i, st in enumerate(ref_steps):
-        b_bits[i] = nid_to_bit.setdefault(st.node_id, 1 << len(nid_to_bit))
-    q_bits = [0] * len(branch_steps)
-    for j, st in enumerate(branch_steps):
-        q_bits[j] = nid_to_bit.setdefault(st.node_id, 1 << len(nid_to_bit))
+    """Assign each shared node_id a unique bit and private nodes 0."""
+    shared = {s.node_id for s in ref_steps} & {s.node_id for s in branch_steps}
+    nid_to_bit = {nid: 1 << idx for idx, nid in enumerate(sorted(shared))}
+    b_bits = [nid_to_bit.get(st.node_id, 0) for st in ref_steps]
+    q_bits = [nid_to_bit.get(st.node_id, 0) for st in branch_steps]
     return b_bits, q_bits
 
 
@@ -860,8 +857,12 @@ def _collect_filtered_side_pair(
 ) -> tuple[set[int], dict[int, set[tuple[int, int]]], dict[tuple[int, int], int], dict[int, set[tuple[int, int]]], dict[tuple[int, int], int]]:
     """Index the smaller k-mer hit array first and filter the larger array by bit-disjointness."""
     s_by_h, s_req, s_masks = _collect_kmer_side_spans(s_hits, s_arr, s_cum, s_bits, k_pigeon)
-    l_all = _span_bitmask(l_bits, 0, len(l_bits))
-    good_h = {h for h, req in s_req.items() if (l_all & ~req) != 0}
+    has_priv_l = any(b == 0 for b in l_bits)
+    if has_priv_l:
+        good_h = set(s_by_h)
+    else:
+        l_all = _span_bitmask(l_bits, 0, len(l_bits))
+        good_h = {h for h, req in s_req.items() if (l_all & ~req) != 0}
     if not good_h:
         return set(), {}, {}, {}, {}
     if len(good_h) < len(s_by_h):
@@ -959,14 +960,24 @@ def _expand_homolog_via_reach3(
     for lst in bwd_js:
         lst.sort()
     for bl, bh, ql, qh in sorted(rects):
-        for i1 in range(bl + 1):
+        rect_qm = _span_bitmask(q_bits, ql, qh)
+        b_left = _span_bitmask(b_bits, bl, bh)
+        for i1 in range(bl, -1, -1):
+            if i1 < bl:
+                b_left |= b_bits[i1]
+            if (b_left & rect_qm) != 0:
+                break
             j1s = [j1 for j1 in fwd_js[i1] if j1 <= ql]
             if not j1s:
                 continue
+            b_nm = b_left
             for i2 in range(bh, m + 1):
+                if i2 > bh:
+                    b_nm |= b_bits[i2 - 1]
+                if (b_nm & rect_qm) != 0:
+                    break
                 if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
                     continue
-                b_nm = _span_bitmask(b_bits, i1, i2)
                 j2s = [j2 for j2 in bwd_js[i2] if j2 >= qh]
                 if not j2s:
                     continue
@@ -974,16 +985,23 @@ def _expand_homolog_via_reach3(
                     if (b_nm & q_bits[j1]) != 0:
                         continue
                     f3 = fwd3[i1 * n_cols + j1]
+                    scan_k, disjoint = j1, True
                     for j2 in j2s:
+                        while scan_k < j2:
+                            if (b_nm & q_bits[scan_k]) != 0:
+                                disjoint = False
+                                break
+                            scan_k += 1
+                        if not disjoint:
+                            break
                         if q_cum[j2] - q_cum[j1] < min_hom_bp:
                             continue
                         b3 = bwd3[i2 * n_cols + j2]
                         if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
                             continue
-                        if (_span_bitmask(q_bits, j1, j2) & b_nm) == 0:
-                            cands.add((i1, i2, j1, j2))
-    if len(cands) > max_pair_checks:
-        return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+                        cands.add((i1, i2, j1, j2))
+                        if len(cands) > max_pair_checks:
+                            return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
     return cands, len(cands), None
 
 
@@ -1021,26 +1039,51 @@ def _expand_homolog_candidates(
         return _expand_homolog_via_reach3(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom_bp, reach3, max_pair_checks)
 
     for bl, bh, ql, qh in sorted(rects):
-        for i1 in range(bl + 1):
-            b_nm = _span_bitmask(b_bits, i1, bh - 1)
+        rect_qm = _span_bitmask(q_bits, ql, qh)
+        b_left = _span_bitmask(b_bits, bl, bh)
+        for i1 in range(bl, -1, -1):
+            if i1 < bl:
+                b_left |= b_bits[i1]
+            if (b_left & rect_qm) != 0:
+                break
+            b_nm = b_left
             for i2 in range(bh, m + 1):
-                b_nm |= b_bits[i2 - 1]
+                if i2 > bh:
+                    b_nm |= b_bits[i2 - 1]
+                if (b_nm & rect_qm) != 0:
+                    break
                 if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
                     continue
-                for j1 in range(ql + 1):
+                for j1 in range(ql, -1, -1):
                     if (b_nm & q_bits[j1]) != 0:
-                        continue
-                    q_nm = _span_bitmask(q_bits, j1, qh - 1)
-                    if (b_nm & q_nm) != 0:
-                        continue
+                        break
                     for j2 in range(qh, n + 1):
-                        if (b_nm & q_bits[j2 - 1]) != 0:
+                        if j2 > qh and (b_nm & q_bits[j2 - 1]) != 0:
                             break
                         if q_cum[j2] - q_cum[j1] >= min_hom_bp:
                             cands.add((i1, i2, j1, j2))
                             if len(cands) > max_pair_checks:
                                 return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
     return cands, len(cands), None
+
+
+def _exceeds_homolog_align_budget(
+    cands: set[tuple[int, int, int, int]],
+    b_full: str, q_full: str, ref_cum: Sequence[int], q_cum: Sequence[int], max_align_calls: int,
+) -> int | None:
+    """Return exceeded alignment count (>max_align_calls) before initializing aligners."""
+    seen: set[tuple[str, str]] = set()
+    for i1, i2, j1, j2 in sorted(cands):
+        bs0, be0, qs0, qe0 = ref_cum[i1], ref_cum[i2], q_cum[j1], q_cum[j2]
+        if be0 <= bs0 or qe0 <= qs0:
+            continue
+        b_seq, q_seq = b_full[bs0:be0], q_full[qs0:qe0]
+        if be0 - bs0 == qe0 - qs0 and b_seq == q_seq:
+            continue
+        seen.add((b_seq, q_seq))
+        if len(seen) > max_align_calls:
+            return len(seen)
+    return None
 
 
 def _eval_homolog_cov(
@@ -1130,6 +1173,9 @@ def _compute_homolog_blocks_exact(
     )
     if pair_fb is not None:
         return [], (time.perf_counter() - t0) * 1000.0, pair_fb
+    over_n = _exceeds_homolog_align_budget(cands, b_full, q_full, ref_cum, q_cum, cfg.max_homolog_align_calls)
+    if over_n is not None:
+        return [], (time.perf_counter() - t0) * 1000.0, f"homolog_align_limit({over_n}>{cfg.max_homolog_align_calls})"
 
     cov_cache: dict[tuple[int, int, int, int], tuple[list[tuple[int, int]], int]] = {}
     seq_cov_cache: dict[tuple[str, str], tuple[list[tuple[int, int]], int]] = {}
