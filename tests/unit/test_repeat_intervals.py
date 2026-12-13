@@ -8,7 +8,7 @@ import pytest
 
 from panflat.gfa_io import load_and_validate_inputs
 from panflat.linearizer import run_chromosome_pipeline
-from panflat.models import BuildConfig
+from panflat.models import BuildConfig, LazyStepTuple
 from panflat.repeat_intervals import (
     REASON_CODES,
     REPEAT_INTERVAL_COLUMNS,
@@ -1061,3 +1061,132 @@ def test_p2_internal_inversion_inverted_outer_anchor_and_minus_canonical_unit(tm
     assert min_ucs[("AltExp#1", "A+,B-", "-")].exact_unit_copies == 6
     assert min_ivs["AltExp#1"].exact_cn_status == "exact"
     assert min_ivs["AltExp#1"].structure_status == "pure_tandem"
+
+
+def _scale_dna(idx: int, length: int = 32) -> str:
+    bases = "ACGT"
+    chars = [bases[(idx >> (2 * shift)) & 3] for shift in range(8)]
+    while len(chars) < length:
+        chars.append(bases[(idx + len(chars) * 3) & 3])
+    return "".join(chars)
+
+
+def test_chromosome_scale_lazy_compact_scaling(tmp_path: Path) -> None:
+    """Exercise lazy/compact scaling paths with >=12k integer nodes and 11 haplotypes."""
+    b = SyntheticInputBuilder(tmp_path / "scale", chrom="Chr01", backbone_prefix="Ref#1#")
+    next_id = 1
+
+    def _new_node(length: int = 32) -> str:
+        nonlocal next_id
+        nid = str(next_id)
+        b.add_node(nid, _scale_dna(next_id, length))
+        next_id += 1
+        return nid
+
+    def _tok(nid: str) -> str:
+        return f"{nid}+"
+
+    ref_prefix_1 = [_new_node() for _ in range(400)]
+    cnv_l = _new_node()
+    cnv_a = _new_node(40)
+    cnv_r = _new_node()
+
+    ref_mid_1 = [_new_node() for _ in range(400)]
+    par_l = _new_node()
+    core_l = _new_node()
+    dev_ref = _new_node(80)
+    dev_alt = _new_node(80)
+    core_r = _new_node()
+    alt_ko_r = _new_node(80)
+    par_r = _new_node()
+
+    ref_snp_seg: list[str] = []
+    alt1_snp_seg: list[str] = []
+    for _ in range(60):
+        anc_seg = [_new_node() for _ in range(130)]
+        snp_r = _new_node(1)
+        snp_a = _new_node(1)
+        b.nodes[snp_r] = "A"
+        b.nodes[snp_a] = "T"
+        ref_snp_seg.extend(anc_seg)
+        ref_snp_seg.append(snp_r)
+        alt1_snp_seg.extend(anc_seg)
+        alt1_snp_seg.append(snp_a)
+
+    rearr_l = _new_node()
+    rearr_mid = [_new_node() for _ in range(500)]
+    rearr_r = _new_node()
+    ref_tail = [_new_node() for _ in range(3000)]
+    assert len(b.nodes) >= 12_000
+
+    cnv_ref_blk = [cnv_l] + [cnv_a] * 10 + [cnv_r]
+    cnv_alt_blk = [cnv_l] + [cnv_a] * 12 + [cnv_r]
+    brk_ref_blk = [par_l, core_l, dev_ref, core_r, par_r]
+    brk_ok_blk = [par_l, core_l, dev_alt, core_r, par_r]
+    brk_ko_blk = [par_l, core_l, dev_alt, alt_ko_r, par_r]
+    rearr_ref_blk = [rearr_l] + rearr_mid + [rearr_r]
+    rearr_alt_blk = [rearr_l] + rearr_mid[250:] + rearr_mid[:250] + [rearr_r]
+
+    ref_nids = ref_prefix_1 + cnv_ref_blk + ref_mid_1 + brk_ref_blk + ref_snp_seg + rearr_ref_blk + ref_tail
+    b.set_ref_path("Ref#1#Chr01", [_tok(x) for x in ref_nids])
+
+    alt_specs = {
+        "AltCNV#1#Chr01": ref_prefix_1 + cnv_alt_blk + ref_mid_1 + brk_ok_blk + alt1_snp_seg + rearr_ref_blk + ref_tail,
+        "AltBroken#1#Chr01": ref_prefix_1 + cnv_ref_blk + ref_mid_1 + brk_ko_blk + ref_snp_seg + rearr_ref_blk + ref_tail,
+        "AltRearr#1#Chr01": ref_prefix_1 + cnv_ref_blk + ref_mid_1 + brk_ok_blk + ref_snp_seg + rearr_alt_blk + ref_tail,
+    }
+    for k in range(1, 8):
+        alt_specs[f"AltOK{k}#1#Chr01"] = (
+            ref_prefix_1 + cnv_ref_blk + ref_mid_1 + brk_ok_blk + ref_snp_seg + rearr_ref_blk + ref_tail
+        )
+    for name, nids in alt_specs.items():
+        b.add_path(name, [_tok(x) for x in nids])
+
+    paths = b.write("scale")
+    cfg = BuildConfig(
+        gfa=str(paths.gfa_path),
+        ref_fa=str(paths.ref_fa_path),
+        backbone_prefix="Ref#1#Chr01",
+        out_prefix=str(paths.out_prefix),
+    )
+    graph = load_and_validate_inputs(cfg)
+    assert isinstance(graph.ref_fragment.steps, LazyStepTuple)
+
+    rearr_r_lo = len(ref_prefix_1) + len(cnv_ref_blk) + len(ref_mid_1) + len(brk_ref_blk) + len(ref_snp_seg) + 1
+    rearr_r_hi = rearr_r_lo + len(rearr_mid)
+    res = analyze_repeat_intervals_from_graph(
+        graph,
+        cfg,
+        extra_intervals=[CandidateIntervalSeed(r_lo=rearr_r_lo, r_hi=rearr_r_hi, cand_id="SEED_REARR_500")],
+    )
+    assert len(res.regions) < 15  # 60 scattered 1bp non-repeat SNPs must not emit spurious regions
+
+    cnv_reg = next(
+        r for r in res.regions
+        if r.left_anchor.endswith(f":{cnv_l}+") and r.right_anchor.endswith(f":{cnv_r}+")
+    )
+    cnv_ivs = _iv_by_hap(res, cnv_reg.region_id)
+    cnv_ucs = _uc_by_hap(res, cnv_reg.region_id)
+    assert cnv_ivs["AltCNV#1"].exact_cn_status == "exact"
+    assert cnv_ivs["AltCNV#1"].structure_status == "pure_tandem"
+    assert cnv_ucs[("Ref#1", f"{cnv_a}+", "+")].exact_unit_copies == 10
+    assert cnv_ucs[("AltCNV#1", f"{cnv_a}+", "+")].exact_unit_copies == 12
+
+    brk_core = next(
+        r for r in _core_regions(res)
+        if r.left_anchor.endswith(f":{core_l}+") and r.right_anchor.endswith(f":{core_r}+")
+    )
+    assert brk_core.parent_region_id != "."
+    assert _iv_by_hap(res, brk_core.region_id)["AltBroken#1"].span_status == "anchor_missing"
+    assert _iv_by_hap(res, brk_core.parent_region_id)["AltBroken#1"].span_status == "measurable"
+
+    rearr_reg = next(
+        r for r in res.regions
+        if r.left_anchor.endswith(f":{rearr_l}+") and r.right_anchor.endswith(f":{rearr_r}+")
+    )
+    rearr_ivs = _iv_by_hap(res, rearr_reg.region_id)
+    assert rearr_ivs["AltRearr#1"].span_status == "measurable"
+    assert rearr_ivs["AltRearr#1"].delta_bp == 0
+    assert rearr_ivs["AltRearr#1"].structure_status == "rearranged"
+    assert rearr_ivs["AltRearr#1"].exact_cn_status == "unknown"
+    assert rearr_ivs["AltRearr#1"].reason == "structural_conflict"
