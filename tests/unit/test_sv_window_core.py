@@ -6,11 +6,13 @@ import ast
 from pathlib import Path
 import random
 import time
+import tracemalloc
 
 import pytest
 
 from panflat.local_sv_solver import (
     ShadowSolverConfig,
+    WindowCNVObservation,
     WindowProblem,
     solve_window_dag,
     solve_window_exhaustive_oracle,
@@ -459,3 +461,248 @@ def test_tricky_structural_parity_and_compact_store_compatibility() -> None:
     res_lazy = solve_window_core(WindowProblem(r_lazy, q_lazy, cstore, 1, 80))  # type: ignore[arg-type]
     assert res_lazy.solve_status == "complete"
     assert [(c.r_lo, c.r_hi, c.k_ref, c.k_alt) for c in res_lazy.unambiguous_cnvs] == [(1, 3, 2, 3)]
+
+
+def test_slots_default_config_check_and_fail_closed_120_locus() -> None:
+    """Verify slots=True default config comparison and 120-locus fail-closed memory/time limits."""
+    nodes_ax = {"A": make_complex_seq(80, 700), "X": make_complex_seq(80, 701)}
+    prob_200 = WindowProblem(
+        tuple([Step("A", "+")] * 200),
+        tuple([Step("A", "+")] * 80 + [Step("X", "+")] + [Step("A", "+")] * 80),
+        nodes_ax,
+        1,
+        80,
+    )
+    # Needs >12,675 states (4225 * 3) and >25,000 edge ops; passes under default ShadowSolverConfig()
+    # and fails closed only when explicit tight limits or lowered ShadowSolverConfig are supplied.
+    res_none = solve_window_core(prob_200)
+    res_default = solve_window_core(prob_200, ShadowSolverConfig())
+    assert res_none.solve_status == "complete"
+    assert res_default.solve_status == "complete"
+    assert res_none.optimal_score == res_default.optimal_score
+    res_old_bug = solve_window_core(prob_200, max_states=12_675, max_edges=25_000)
+    assert res_old_bug.solve_status == "unresolved"
+    res_custom_cfg = solve_window_core(
+        prob_200, ShadowSolverConfig(dag_max_state_cells=4_000, dag_max_edges=24_000)
+    )
+    assert res_custom_cfg.solve_status == "unresolved"
+
+    # 120-locus private spacer must fail closed cleanly in < 2s and < 12 MiB peak.
+    nodes120: dict[str, str] = {"U": make_complex_seq(80, seed=1)}
+    r120: list[Step] = []
+    q120: list[Step] = []
+    for idx in range(120):
+        rn, qn = f"ref{idx}", f"alt{idx}"
+        nodes120[rn] = make_complex_seq(80, seed=1000 + idx)
+        nodes120[qn] = make_complex_seq(80, seed=2000 + idx)
+        r120.extend([Step("U", "+"), Step("U", "+"), Step(rn, "+")])
+        q120.extend([Step("U", "+"), Step("U", "+"), Step("U", "+"), Step(qn, "+")])
+    prob120 = WindowProblem(tuple(r120), tuple(q120), nodes120, 1, 80)
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    res120 = solve_window_core(prob120)
+    dt120 = time.perf_counter() - t0
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert res120.solve_status == "unresolved"
+    assert dt120 < 2.0, f"120-locus took {dt120:.3f}s"
+    assert peak_bytes < 12 * 1024 * 1024, f"120-locus peak {peak_bytes / (1024 * 1024):.2f} MiB"
+
+
+def test_del_coalescing_across_ins_bridges_with_homolog_residuals() -> None:
+    """DEL+INS+HOMOLOG_BLOCK coalesces both >=50bp and <50bp residual DELs with 100% DAG parity."""
+    nodes = {
+        "A": make_complex_seq(80, 5000),
+        "B": make_complex_seq(80, 5001),
+        "D0": make_complex_seq(120, 5002),
+        "D1": make_complex_seq(80, 5003),
+        "I1": make_complex_seq(60, 5004),
+        "I2": make_complex_seq(60, 5005),
+        "R_BIG": make_complex_seq(150, 5006),
+        "R_SML": make_complex_seq(110, 5007),
+        "R_A40": make_complex_seq(110, 5008),
+        "R_B40": make_complex_seq(110, 5009),
+    }
+    nodes["Q_BIG_SUF"] = nodes["R_BIG"][80:]  # prefix 80bp (>=50bp) residual DEL
+    nodes["Q_SML_SUF"] = nodes["R_SML"][40:]  # prefix 40bp (<50bp) residual DEL
+    nodes["Q_SML_PRE"] = nodes["R_SML"][:70]  # suffix 40bp (<50bp) residual DEL
+    nodes["Q_A40"] = nodes["R_A40"][:70]      # trailing 40bp (<50bp) DEL
+    nodes["Q_B40"] = nodes["R_B40"][40:]      # leading 40bp (<50bp) DEL
+
+    cfg = ShadowSolverConfig()
+    cases = [
+        (
+            "del_ins_hom_lt50",
+            ("A", "D0", "R_SML", "B"),
+            ("A", "I1", "Q_SML_SUF", "B"),
+            ((160, 320),),
+        ),
+        (
+            "del_2ins_hom_ge50",
+            ("A", "D0", "R_BIG", "B"),
+            ("A", "I1", "I2", "Q_BIG_SUF", "B"),
+            ((160, 360),),
+        ),
+        (
+            "hom_lt50_ins_del",
+            ("A", "R_SML", "D0", "B"),
+            ("A", "Q_SML_PRE", "I1", "B"),
+            ((230, 390),),
+        ),
+        (
+            "del_ins_del",
+            ("A", "D0", "D1", "B"),
+            ("A", "I1", "B"),
+            ((160, 360),),
+        ),
+        (
+            "hom_lt50_ins_hom_lt50",
+            ("A", "R_A40", "R_B40", "B"),
+            ("A", "Q_A40", "I1", "Q_B40", "B"),
+            ((230, 310),),
+        ),
+    ]
+    for label, ref_nids, alt_nids, exp_dels in cases:
+        prob = WindowProblem(
+            tuple(Step(nid, "+") for nid in ref_nids),
+            tuple(Step(nid, "+") for nid in alt_nids),
+            nodes,
+            1,
+            80,
+        )
+        dag_res = solve_window_dag(prob, cfg)
+        assert dag_res.fallback_reason is None, label
+        core_res = solve_window_core(prob, cfg)
+        _assert_core_matches_dag(core_res, dag_res, label)
+        assert core_res.unambiguous_dels == exp_dels, label
+
+
+def test_exact_64bit_kmer_homology_inv_large_and_hom_large() -> None:
+    """Exact 64-bit k-mer filtering solves inv-large and hom-large under default config in < 1s."""
+    nodes = {ch: make_complex_seq(80, 700 + i) for i, ch in enumerate(sorted(set("ABCDHX")))}
+    nodes["H"] = nodes["D"]
+    relaxed = ShadowSolverConfig(
+        dag_max_state_cells=50_000,
+        dag_max_edges=250_000,
+        max_enumerated_optimal_paths=10_000,
+        dag_max_steps_per_side=400,
+        max_homolog_align_calls=50_000,
+        max_homolog_pair_checks=2_000_000,
+    )
+
+    prob_inv = WindowProblem(
+        _mk_steps("X+" + "A+" * 35 + "B+" * 35),
+        _mk_steps("B+" * 36 + "X-" + "A+" * 36),
+        nodes,
+        1,
+        80,
+    )
+    t0 = time.perf_counter()
+    core_inv = solve_window_core(prob_inv)
+    dt_inv = time.perf_counter() - t0
+    dag_inv = solve_window_dag(prob_inv, relaxed)
+    assert dag_inv.fallback_reason is None
+    _assert_core_matches_dag(core_inv, dag_inv, "inv-large")
+    assert dt_inv < 1.0, f"inv-large took {dt_inv:.3f}s"
+
+    prob_hom = WindowProblem(
+        _mk_steps("D" + "A" * 32 + "C" + "B" * 33),
+        _mk_steps("B" * 34 + "H" + "A" * 32 + "CC"),
+        nodes,
+        1,
+        80,
+    )
+    t1 = time.perf_counter()
+    core_hom = solve_window_core(prob_hom)
+    dt_hom = time.perf_counter() - t1
+    dag_hom = solve_window_dag(prob_hom, relaxed)
+    assert dag_hom.fallback_reason is None
+    _assert_core_matches_dag(core_hom, dag_hom, "hom-large")
+    assert dt_hom < 1.0, f"hom-large took {dt_hom:.3f}s"
+
+
+def test_fast_paths_empty_rotated_and_linear_q_run() -> None:
+    """Verify empty-side O(L), rotated array O(L), linear K_q>64 Q-run, and unsplit mandatory flag."""
+    nodes = {ch: make_complex_seq(80, 800 + i) for i, ch in enumerate("ABCDEFXZ")}
+
+    # Empty query / empty ref fast paths vs DAG on small inputs and O(L) speed on large inputs.
+    for label, rs, qs in [("A6_empty", "A" * 6, ""), ("empty_A6", "", "A" * 6)]:
+        p = WindowProblem(_mk_steps(rs), _mk_steps(qs), nodes, 1, 80)
+        dag = solve_window_dag(p)
+        core = solve_window_core(p)
+        assert core.used_fast_path
+        _assert_core_matches_dag(core, dag, label)
+
+    core_385 = solve_window_core(WindowProblem(_mk_steps("A" * 385), (), nodes, 1, 80))
+    assert core_385.solve_status == "complete" and core_385.used_fast_path
+    assert core_385.unambiguous_dels == ((80, 80 + 385 * 80),)
+    core_empty_50 = solve_window_core(WindowProblem((), _mk_steps("A" * 50), nodes, 1, 80))
+    assert core_empty_50.solve_status == "complete" and core_empty_50.used_fast_path
+    assert core_empty_50.unmatched_ins_node_ids == ("A",)
+
+    # Rotated equal-copy arrays vs DAG on small cases (equal, unequal lengths, cross-node homology) + U1 (CD)^316 vs (DC)^316.
+    rot_cases = [
+        ("rot_CD5", "CD" * 5, "DC" * 5, {"C": make_complex_seq(80, 1), "D": make_complex_seq(80, 2)}, True),
+        ("rot_ABC5", "ABC" * 5, "BCA" * 5, {"A": make_complex_seq(80, 3), "B": make_complex_seq(80, 4), "C": make_complex_seq(80, 5)}, True),
+        ("rot_unequal_CD5", "CD" * 5, "DC" * 5, {"C": make_complex_seq(30, 6), "D": make_complex_seq(80, 7)}, True),
+        ("rot_unequal_rev", "CD" * 5, "DC" * 5, {"C": make_complex_seq(80, 8), "D": make_complex_seq(30, 9)}, True),
+        ("rot_unequal_ABC5", "ABC" * 5, "BCA" * 5, {"A": make_complex_seq(80, 10), "B": make_complex_seq(40, 11), "C": make_complex_seq(40, 12)}, True),
+        ("rot_hom_C_eq_D", "CD" * 5, "DC" * 5, {"C": nodes["C"], "D": nodes["C"]}, False),
+    ]
+    for label, rs, qs, nd, expect_fast in rot_cases:
+        p = WindowProblem(_mk_steps(rs), _mk_steps(qs), nd, 1, 80)
+        dag = solve_window_dag(p)
+        core = solve_window_core(p)
+        assert core.used_fast_path == expect_fast, label
+        _assert_core_matches_dag(core, dag, label)
+
+    u1_t0 = time.perf_counter()
+    u1_res = solve_window_core(WindowProblem(_mk_steps("CD" * 316), _mk_steps("DC" * 316), nodes, 1, 80))
+    assert u1_res.solve_status == "complete" and u1_res.used_fast_path
+    assert u1_res.optimal_score == (100_960, 50_480, 0, 0, 0, -2)
+    assert u1_res.n_optimal_paths == 2
+    assert (time.perf_counter() - u1_t0) < 0.1
+
+    # Linear O(K_q) Q-run: ADA -> A^1000 keeps separator deletion and runs fast.
+    ada_t0 = time.perf_counter()
+    ada_res = solve_window_core(WindowProblem(_mk_steps("ADA"), _mk_steps("A" * 1000), nodes, 1, 80))
+    ada_dt = time.perf_counter() - ada_t0
+    assert ada_res.solve_status == "complete"
+    assert ada_res.unambiguous_cnvs == ()
+    assert ada_res.unambiguous_dels == ((160, 240),)
+    assert [(k[0], k[1]) for k in ada_res.ambiguous_cnv_loci] == [(1, 2), (3, 4)]
+    assert ada_dt < 0.25, f"ADA->A^1000 took {ada_dt * 1000:.1f}ms"
+
+    # Cross-suite wave2 compatibility: test_fallback_copy_splits + allow_mandatory_split=False.
+    relaxed = ShadowSolverConfig(dag_max_state_cells=50_000, dag_max_edges=250_000, max_enumerated_optimal_paths=10_000, dag_max_steps_per_side=400)
+    for label, rs, qs in [
+        ("ab_phase", "AB" + "D" + "AB" * 46, "BA" * 48),
+        ("multi_spacer", "AB" * 3 + "E" + "AB" * 4 + "F" + "AB" * 5, "AB" * 13),
+        ("abcbabcb", "ABCBABCB", "BCBABCB"),
+    ]:
+        p = WindowProblem(_mk_steps(rs), _mk_steps(qs), nodes, 1, 80)
+        _assert_core_matches_dag(solve_window_core(p), solve_window_dag(p, relaxed), label)
+
+    ref_m: list[str] = []
+    alt_m: list[str] = []
+    for idx in range(6):
+        f, g, sp = f"F{idx}", f"G{idx}", f"Spacer{idx}"
+        ref_m.extend([f, f, g, g, sp])
+        alt_m.extend([g, g, g, f, f, f, sp])
+    mid_rank = len(ref_m) + 4
+    ref_m.extend(["U", "U", "x", "U", "U", "y", "U", "U"])
+    alt_m.extend(["U", "U", "a", "U", "U", "U", "b", "U", "U", "U", "c", "U", "U"])
+    mn = {nid: make_complex_seq(80, 4400 + i) for i, nid in enumerate(sorted(set(ref_m + alt_m)))}
+    res_unsplit = solve_window_core(
+        WindowProblem(tuple(Step(x, "+") for x in ref_m), tuple(Step(x, "+") for x in alt_m), mn, 1, 80),
+        allow_mandatory_split=False,
+    )
+    assert res_unsplit.solve_status == "complete"
+    assert res_unsplit.has_del_ambiguity
+    assert [
+        (obs.r_lo, obs.r_hi, obs.k_ref, obs.k_alt)
+        for obs in res_unsplit.unambiguous_cnvs
+        if obs.unit_tokens == (("U", "+"),)
+    ] == [(mid_rank, mid_rank + 2, 2, 3)]
+    # Ensure partial match / complete preserves WindowCNVObservation fields cleanly
+    assert isinstance(res_unsplit.unambiguous_cnvs[0], WindowCNVObservation)

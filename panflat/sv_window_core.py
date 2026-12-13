@@ -6,7 +6,9 @@ import bisect
 import collections
 from dataclasses import dataclass, fields
 import time
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
+
+import numpy as np
 
 from panflat.gfa_io import revcomp
 from panflat.local_sv_solver import (
@@ -20,13 +22,12 @@ from panflat.local_sv_solver import (
     _TransitionEdge,
     _ZERO_SCORE,
     _add_score,
-    _compute_homolog_blocks,
     _cum_bp_for_steps,
     _estimate_homolog_index_peak_bytes,
     _find_rotation_shift,
     _guaranteed_exact_seed_len,
     _is_full_step,
-    _is_maximal_and_unorphaned_tandem_pair,
+    _rolling_kmer_hashes_u64,
     _sequences_share_kmer_chunked,
     _step_seq,
     _unit_bp_len,
@@ -41,10 +42,12 @@ from panflat.repeat_guard import (
 )
 from panflat.tandem_runs import primitive_runs
 
-_DEFAULT_CORE_MAX_STATES = 65_536
-_DEFAULT_CORE_MAX_EDGES = 250_000
+_DEFAULT_SHADOW_CFG = ShadowSolverConfig()
+_DEFAULT_CORE_MAX_STATES = 32_768
+_DEFAULT_CORE_MAX_EDGES = 26_000
 _BEAM_WIDTH = 16
 _SOLVE_FIELDS = tuple(f.name for f in fields(WindowSolveResult))
+_NEG_INF_3: tuple[int, int, int] = (-10**18, -10**18, -10**18)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +191,34 @@ def _extract_least_period(steps: Sequence[Step]) -> tuple[tuple[tuple[str, str],
     return (toks[:p], length // p) if length % p == 0 else (toks, 1)
 
 
+def _solve_empty_side_fast_path(
+    prob: WindowProblem, cfg: ShadowSolverConfig, ref_cum: Sequence[int], q_cum: Sequence[int], t_start: float,
+) -> _SubMeta | None:
+    """O(L) exact fast path when `m == 0` or `n == 0`."""
+    m, n = len(prob.ref_steps), len(prob.branch_steps)
+    if m > 0 and n > 0:
+        return None
+    ms = (time.perf_counter() - t_start) * 1000.0
+    if m == 0 and n == 0:
+        res0 = WindowCoreResult(_ZERO_SCORE, 1, (), (), (), False, (), (), True, True, 0, 0.0, ms, used_fast_path=True)
+        return _SubMeta(res0, (), False, False, (), ())
+    if n == 0:
+        tot_bp, bp0 = ref_cum[m], prob.ref_bp_offset
+        dels = ((bp0, bp0 + tot_bp),) if tot_bp >= cfg.min_sv_len else ()
+        res_d = WindowCoreResult(
+            (0, 0, 0, 0, 0, -1), 1, (), (), dels, False, (), (), True, True, 1, 0.0, ms,
+            non_preserved_ref_bp_ivs=dels, used_fast_path=True,
+        )
+        return _SubMeta(res_d, (), False, False, ((0, tot_bp),) if tot_bp > 0 else (), ())
+    unm = tuple(sorted({st.node_id for st in prob.branch_steps}))
+    tot_q = q_cum[n]
+    res_i = WindowCoreResult(
+        (0, 0, 0, 0, 0, -1), 1, (), (), (), False, (), (), True, True, 1, 0.0, ms,
+        internal_ins_ranks=(prob.ref_rank_offset,), unmatched_ins_node_ids=unm, used_fast_path=True,
+    )
+    return _SubMeta(res_i, (), False, False, (), ((0, tot_q),) if tot_q > 0 else ())
+
+
 def _solve_pure_tandem_array(
     prob: WindowProblem, cfg: ShadowSolverConfig, ref_lens: Sequence[int], q_lens: Sequence[int], t_start: float,
 ) -> WindowCoreResult | None:
@@ -212,6 +243,64 @@ def _solve_pure_tandem_array(
         (tot_bp, m_bp, 0, 0, tot_bp, -1), 1, (obs,) if is_sv else (), (), (), False, (), (),
         True, True, 1, 0.0, (time.perf_counter() - t_start) * 1000.0, None, () if is_sv else (obs,), loss,
         used_fast_path=True,
+    )
+
+
+def _has_cross_node_homology_in_period(
+    prob: WindowProblem, p: int, ref_lens: Sequence[int], q_lens: Sequence[int],
+    cfg: ShadowSolverConfig, min_hom_bp: int,
+) -> bool:
+    """Return True iff any cross-node homologous block can exist in a rotated equal-copy array."""
+    if sum(ref_lens[:p]) - min(ref_lens[:p]) < min_hom_bp:
+        return False
+    mini = WindowProblem(prob.ref_steps[: 2 * p], prob.branch_steps[: 2 * p], prob.nodes, 0, 0)
+    rl2, rc2 = ref_lens[: 2 * p], [0] * (2 * p + 1)
+    ql2, qc2 = q_lens[: 2 * p], [0] * (2 * p + 1)
+    for idx in range(2 * p):
+        rc2[idx + 1], qc2[idx + 1] = rc2[idx] + rl2[idx], qc2[idx] + ql2[idx]
+    hom_e, _, hom_fb = _compute_homolog_blocks_exact(
+        mini, rl2, rc2, ql2, qc2, {}, cfg, _DEFAULT_CORE_MAX_STATES, _DEFAULT_CORE_MAX_EDGES, min_hom_bp,
+        use_reach3=False,
+    )
+    return bool(hom_e) or hom_fb is not None
+
+
+def _solve_rotated_equal_copy_array(
+    prob: WindowProblem, cfg: ShadowSolverConfig, ref_lens: Sequence[int], q_lens: Sequence[int],
+    min_hom_bp: int, t_start: float,
+) -> WindowCoreResult | None:
+    """O(L) exact solver for pure rotated equal-copy arrays with distinct period tokens."""
+    m, n = len(prob.ref_steps), len(prob.branch_steps)
+    if m == 0 or m != n or any(ln <= 0 for ln in ref_lens) or any(ln <= 0 for ln in q_lens):
+        return None
+    pb, pq = _extract_least_period(prob.ref_steps), _extract_least_period(prob.branch_steps)
+    if pb is None or pq is None or len(pb[0]) < 2 or pb[1] != pq[1] or pb[1] < 2 or len(pq[0]) != len(pb[0]):
+        return None
+    raw_b, raw_q, p = pb[0], pq[0], len(pb[0])
+    s = _find_rotation_shift(raw_b, raw_q)
+    if s <= 0 or len({nid for nid, _ in raw_b}) != p:
+        return None
+    if _has_cross_node_homology_in_period(prob, p, ref_lens, q_lens, cfg, min_hom_bp):
+        return None
+    prefix_bp, suffix_bp = sum(ref_lens[:s]), sum(ref_lens[s:p])
+    u_bp, k, r0 = prefix_bp + suffix_bp, pb[1], prob.ref_rank_offset
+    if prefix_bp < suffix_bp:
+        m_bp, matched = k * u_bp - prefix_bp, tuple(range(r0 + s, r0 + m))
+        ins_ranks, unm = (r0 + m,), tuple(sorted({nid for nid, _ in raw_b[:s]}))
+        eq_spans = _collect_equal_copy_spans(prob.ref_steps, r0, ((s, m - s),), set(unm))
+        n_opt = 1
+    elif suffix_bp < prefix_bp:
+        m_bp, matched = k * u_bp - suffix_bp, tuple(range(r0, r0 + m - (p - s)))
+        ins_ranks, unm = (r0,), tuple(sorted({nid for nid, _ in raw_b[s:p]}))
+        eq_spans = _collect_equal_copy_spans(prob.ref_steps, r0, ((0, m - (p - s)),), set(unm))
+        n_opt = 1
+    else:
+        m_bp, matched = k * u_bp - prefix_bp, tuple(range(r0 + s, r0 + m - (p - s)))
+        ins_ranks, unm, eq_spans, n_opt = (r0, r0 + m), tuple(sorted({nid for nid, _ in raw_b})), (), 2
+    return WindowCoreResult(
+        (2 * m_bp, m_bp, 0, 0, 0, -2), n_opt, (), (), (), False, (), eq_spans, True, True, 1, 0.0,
+        (time.perf_counter() - t_start) * 1000.0, matched_1to1_ranks=matched,
+        internal_ins_ranks=ins_ranks, unmatched_ins_node_ids=unm, used_fast_path=True,
     )
 
 
@@ -273,33 +362,65 @@ def _find_mandatory_segments(
     return segs
 
 
-def _collect_unit_occ(
-    steps: Sequence[Step], *, maximal_only: bool,
-) -> tuple[dict[tuple[tuple[str, str], ...], list[tuple[int, int, int, tuple[tuple[str, str], ...]]]], set[tuple[tuple[str, str], ...]], list[tuple[str, str] | None]]:
-    """Index `k >= 2` periodic runs via `primitive_runs` and return raw `k >= 2` units."""
-    toks: list[tuple[str, str] | None] = [st.token if _is_full_step(st) else None for st in steps]
-    n = len(toks)
+def _node_id_span_bounds(steps: Sequence[Step]) -> tuple[dict[str, int], dict[str, int]]:
+    """Return `(first_idx, last_idx)` dicts per `node_id` in `O(len(steps))`."""
+    first_idx: dict[str, int] = {}
+    last_idx: dict[str, int] = {}
+    for idx, st in enumerate(steps):
+        first_idx.setdefault(st.node_id, idx)
+        last_idx[st.node_id] = idx
+    return first_idx, last_idx
+
+
+def _collect_b_maximal_occs(
+    b_toks: Sequence[tuple[str, str] | None], b_runs: Sequence[tuple[int, int, int]],
+    full_b_toks: Sequence[tuple[str, str] | None], sb_off: int,
+) -> tuple[dict[tuple[tuple[str, str], ...], list[tuple[int, int, int, tuple[tuple[str, str], ...]]]], set[tuple[tuple[str, str], ...]]]:
+    """Collect globally maximal `k >= 2` reference tandem runs grouped by canonical unit."""
     by_can: dict[tuple[tuple[str, str], ...], list[tuple[int, int, int, tuple[tuple[str, str], ...]]]] = collections.defaultdict(list)
-    can_cache: dict[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]] = {}
     raw_k2: set[tuple[tuple[str, str], ...]] = set()
-    for rs, re, p in primitive_runs(toks):
+    m_full = len(full_b_toks)
+    for rs, re, p in b_runs:
         if re - rs < 2 * p:
             continue
-        s_end = min(rs + p, re - 2 * p + 1) if maximal_only else (re - 2 * p + 1)
-        for s in range(rs, s_end):
-            raw_u = tuple(toks[s : s + p])  # type: ignore[arg-type]
-            can_u = can_cache.setdefault(raw_u, canonical_rotation(raw_u))
-            if maximal_only:
-                k = (re - s) // p
-                e = s + k * p
-                if k >= 2 and not (s >= p and tuple(toks[s - p : s]) == raw_u) and not (e + p <= n and tuple(toks[e : e + p]) == raw_u):
-                    by_can[can_u].append((s, e, k, raw_u))
-                    raw_k2.add(raw_u)
-            else:
-                raw_k2.add(raw_u)
-                for k in range(2, (re - s) // p + 1):
-                    by_can[can_u].append((s, s + k * p, k, raw_u))
-    return by_can, raw_k2, toks
+        can_u = canonical_rotation(b_toks[rs : rs + p])  # type: ignore[arg-type]
+        for s in range(rs, min(rs + p, re - 2 * p + 1)):
+            k = (re - s) // p
+            e = s + k * p
+            raw_u = tuple(b_toks[s : s + p])  # type: ignore[arg-type]
+            g1, g2 = sb_off + s, sb_off + e
+            if (g1 >= p and tuple(full_b_toks[g1 - p : g1]) == raw_u) or (g2 + p <= m_full and tuple(full_b_toks[g2 : g2 + p]) == raw_u):
+                continue
+            by_can[can_u].append((s, e, k, raw_u))
+            raw_k2.add(raw_u)
+    return by_can, raw_k2
+
+
+def _collect_q_run_occs(
+    q_toks: Sequence[tuple[str, str] | None], q_runs: Sequence[tuple[int, int, int]],
+    b_mid_by_can: dict[tuple[tuple[str, str], ...], bool],
+) -> dict[tuple[tuple[str, str], ...], list[tuple[int, int, int, tuple[tuple[str, str], ...]]]]:
+    """Collect query periodic sub-runs, using O(K_q) boundary anchors when `K_q > 64 and not b_has_mid`."""
+    q_by_can: dict[tuple[tuple[str, str], ...], list[tuple[int, int, int, tuple[tuple[str, str], ...]]]] = collections.defaultdict(list)
+    for rs, re, p in q_runs:
+        if re - rs < 2 * p:
+            continue
+        can_u = canonical_rotation(q_toks[rs : rs + p])  # type: ignore[arg-type]
+        if can_u not in b_mid_by_can:
+            continue
+        k_run = (re - rs) // p
+        if k_run > 64 and not b_mid_by_can[can_u]:
+            raw_pref = tuple(q_toks[rs : rs + p])  # type: ignore[arg-type]
+            raw_suff = tuple(q_toks[re - p : re])  # type: ignore[arg-type]
+            for k in range(2, k_run + 1):
+                q_by_can[can_u].append((rs, rs + k * p, k, raw_pref))
+                q_by_can[can_u].append((re - k * p, re, k, raw_suff))
+            continue
+        for s in range(rs, re - 2 * p + 1):
+            raw_u = tuple(q_toks[s : s + p])  # type: ignore[arg-type]
+            for k in range(2, (re - s) // p + 1):
+                q_by_can[can_u].append((s, s + k * p, k, raw_u))
+    return q_by_can
 
 
 def _enumerate_tandem_cnv_edges(
@@ -307,42 +428,76 @@ def _enumerate_tandem_cnv_edges(
     sb_off: int, sq_off: int, cfg: ShadowSolverConfig, max_edges: int,
 ) -> tuple[dict[tuple[int, int], list[_TransitionEdge]], int, str | None]:
     """Enumerate valid in-phase TANDEM_CNV transitions checking global maximality & unorphaning."""
-    b_by_can, b_raw_k2, b_toks = _collect_unit_occ(sub_r, maximal_only=True)
-    q_by_can, q_raw_k2, q_toks = _collect_unit_occ(sub_q, maximal_only=False)
-    b_pos: dict[tuple[str, str] | None, list[int]] = collections.defaultdict(list)
-    q_pos: dict[tuple[str, str] | None, list[int]] = collections.defaultdict(list)
+    b_toks = [st.token if _is_full_step(st) else None for st in sub_r]
+    q_toks = [st.token if _is_full_step(st) else None for st in sub_q]
+    b_runs, q_runs = list(primitive_runs(b_toks)), list(primitive_runs(q_toks))
+    phase_work = sum(p * min(p, re - rs - 2 * p + 1) for rs, re, p in b_runs + q_runs if re - rs >= 2 * p)
+    if phase_work > max(262_144, 8 * (len(sub_r) + len(sub_q))):
+        return {}, 0, "phase_index_limit"
+
+    full_b_toks = [st.token if _is_full_step(st) else None for st in full_prob.ref_steps]
+    b_by_can, b_raw_k2 = _collect_b_maximal_occs(b_toks, b_runs, full_b_toks, sb_off)
+    q_raw_k2 = {
+        tuple(q_toks[s : s + p])  # type: ignore[arg-type]
+        for rs, re, p in q_runs if re - rs >= 2 * p
+        for s in range(rs, min(rs + p, re - 2 * p + 1))
+    }
+    b_pos: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
     for idx, tk in enumerate(b_toks):
         if tk is not None:
             b_pos[tk].append(idx)
+    m_full = len(full_b_toks)
+    for raw_u in sorted(q_raw_k2):
+        p, can_u = len(raw_u), canonical_rotation(raw_u)  # type: ignore[arg-type]
+        for s in b_pos.get(raw_u[0], ()):  # type: ignore[index]
+            g1, g2 = sb_off + s, sb_off + s + p
+            if s + p <= len(b_toks) and tuple(b_toks[s : s + p]) == raw_u:
+                if not (g1 >= p and tuple(full_b_toks[g1 - p : g1]) == raw_u) and not (g2 + p <= m_full and tuple(full_b_toks[g2 : g2 + p]) == raw_u):
+                    b_by_can[can_u].append((s, s + p, 1, raw_u))  # type: ignore[arg-type]
+
+    b_first, b_last = _node_id_span_bounds(full_prob.ref_steps)
+    q_first, q_last = _node_id_span_bounds(full_prob.branch_steps)
+    b_mid_by_can: dict[tuple[tuple[str, str], ...], bool] = {}
+    span_by_can: dict[tuple[tuple[str, str], ...], tuple[int, int, int, int]] = {}
+    for can_u, occs in b_by_can.items():
+        nids = {nid for nid, _ in can_u}
+        fb, lb = min(b_first[nid] for nid in nids), max(b_last[nid] for nid in nids)
+        fq = min((q_first[nid] for nid in nids if nid in q_first), default=len(full_prob.branch_steps))
+        lq = max((q_last[nid] for nid in nids if nid in q_last), default=-1)
+        span_by_can[can_u] = (fb, lb, fq, lq)
+        b_mid_by_can[can_u] = any(fb < sb_off + i1 and lb >= sb_off + i2 for i1, i2, _, _ in occs)
+
+    q_by_can = _collect_q_run_occs(q_toks, q_runs, b_mid_by_can)
+    q_pos: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
     for idx, tk in enumerate(q_toks):
         if tk is not None:
             q_pos[tk].append(idx)
-    for raw_u in sorted(q_raw_k2):
-        p, can_u = len(raw_u), canonical_rotation(raw_u)
-        for s in b_pos.get(raw_u[0], ()):
-            if s + p <= len(b_toks) and tuple(b_toks[s : s + p]) == raw_u:
-                if not (s >= p and tuple(b_toks[s - p : s]) == raw_u) and not (s + 2 * p <= len(b_toks) and tuple(b_toks[s + p : s + 2 * p]) == raw_u):
-                    b_by_can[can_u].append((s, s + p, 1, raw_u))
     for raw_u in sorted(b_raw_k2):
         p, can_u = len(raw_u), canonical_rotation(raw_u)
-        for j1 in q_pos.get(raw_u[0], ()):
-            if j1 + p <= len(q_toks) and tuple(q_toks[j1 : j1 + p]) == raw_u:
-                q_by_can[can_u].append((j1, j1 + p, 1, raw_u))
+        _, _, fq, lq = span_by_can[can_u]
+        if not b_mid_by_can[can_u]:
+            for j1 in {max(0, fq - sq_off), max(0, lq - sq_off - p + 1)}:
+                if j1 + p <= len(q_toks) and tuple(q_toks[j1 : j1 + p]) == raw_u:
+                    q_by_can[can_u].append((j1, j1 + p, 1, raw_u))
+        else:
+            for j1 in q_pos.get(raw_u[0], ()):
+                if j1 + p <= len(q_toks) and tuple(q_toks[j1 : j1 + p]) == raw_u:
+                    q_by_can[can_u].append((j1, j1 + p, 1, raw_u))
 
     cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]] = collections.defaultdict(list)
     total_cnv = 0
     for can_u in sorted(set(b_by_can) & set(q_by_can)):
         u_bp = _unit_bp_len(can_u, full_prob.nodes)
+        fb, lb, fq, lq = span_by_can[can_u]
         q_occ = sorted(set(q_by_can[can_u]))
         for i1, i2, k_ref, raw_b in sorted(set(b_by_can[can_u])):
+            b_has_l, b_has_r = fb < sb_off + i1, lb >= sb_off + i2
             for j1, j2, k_alt, raw_q in q_occ:
                 if k_ref == k_alt or max(k_ref, k_alt) < 2 or (min(k_ref, k_alt) == 1 and raw_b != raw_q):
                     continue
-                if not _is_maximal_and_unorphaned_tandem_pair(
-                    full_prob.ref_steps, full_prob.branch_steps, sb_off + i1, sb_off + i2, raw_b, sq_off + j1, sq_off + j2, raw_q
-                ):
+                if (not b_has_l and fq < sq_off + j1) or (not b_has_r and lq >= sq_off + j2):
                     continue
-                r_sh = _find_rotation_shift(raw_b, raw_q)
+                r_sh = 0 if raw_b == raw_q else _find_rotation_shift(raw_b, raw_q)
                 if r_sh < 0:
                     continue
                 tot_u_bp = (k_ref + k_alt) * u_bp
@@ -399,6 +554,435 @@ def _build_suffix_bounds(
     return _SuffixBounds(rem_b_m, rem_q_m, rem_b, rem_q, max_cnv_j, max_inv_j, max_hom_j, suf_q_ex, suf_b_ex, suf_hom)
 
 
+def _iter_s123_transitions(
+    prob: WindowProblem, ref_lens: Sequence[int], cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]],
+    m: int, n: int, i: int, j: int,
+) -> list[tuple[int, int, tuple[int, int, int]]]:
+    """Return 1-mode `(i2, j2, score3)` transitions without HOMOLOG_BLOCK edges."""
+    out: list[tuple[int, int, tuple[int, int, int]]] = []
+    if i < m:
+        out.append((i + 1, j, (0, 0, 0)))
+    if j < n:
+        out.append((i, j + 1, (0, 0, 0)))
+    if i < m and j < n:
+        sb, sq = prob.ref_steps[i], prob.branch_steps[j]
+        if _is_full_step(sb) and _is_full_step(sq) and sb.node_id == sq.node_id:
+            lb = ref_lens[i]
+            out.append((i + 1, j + 1, (2 * lb, lb, 0) if sb.orient == sq.orient else (0, 0, 2 * lb)))
+        for e in cnv_by_start.get((i, j), ()):
+            out.append((e.i2, e.j2, e.base_score[:3]))
+    return out
+
+
+def _compute_s123_reachability(
+    prob: WindowProblem, ref_lens: Sequence[int], q_lens: Sequence[int],
+    cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]], max_states: int, max_edges: int,
+) -> tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]] | None:
+    """Compute exact 1-mode `(S1, S2, S3)` fwd/bwd tables for lossless HOMOLOG_BLOCK pruning."""
+    m, n = len(prob.ref_steps), len(prob.branch_steps)
+    n_cols = n + 1
+    bounds = _build_suffix_bounds(prob.ref_steps, prob.branch_steps, ref_lens, q_lens, cnv_by_start, {})
+    if bounds.upper_bound(0, 0)[:3] == (0, 0, 0):
+        return None
+    layers: list[dict[int, tuple[int, int, int]]] = [{} for _ in range(m + n + 1)]
+    layers[0][0] = (0, 0, 0)
+    lb3: tuple[int, int, int] = (0, 0, 0)
+    for diag in range(m + n + 1):
+        layer = layers[diag]
+        if not layer:
+            continue
+        if diag == m + n:
+            lb3 = max([lb3, *layer.values()])
+            break
+        ranked = sorted(
+            layer.items(),
+            key=lambda kv: (
+                kv[1][0] + bounds.upper_bound(kv[0] // n_cols, kv[0] % n_cols)[0],
+                kv[1][1] + bounds.upper_bound(kv[0] // n_cols, kv[0] % n_cols)[1],
+                kv[1][2] + bounds.upper_bound(kv[0] // n_cols, kv[0] % n_cols)[2],
+            ),
+            reverse=True,
+        )[:_BEAM_WIDTH]
+        for cell, u3 in ranked:
+            i, j = divmod(cell, n_cols)
+            for i2, j2, s3 in _iter_s123_transitions(prob, ref_lens, cnv_by_start, m, n, i, j):
+                cand = (u3[0] + s3[0], u3[1] + s3[1], u3[2] + s3[2])
+                vc = i2 * n_cols + j2
+                if vc not in layers[i2 + j2] or cand > layers[i2 + j2][vc]:
+                    layers[i2 + j2][vc] = cand
+
+    fwd3: dict[int, tuple[int, int, int]] = {0: (0, 0, 0)}
+    buckets: list[list[int]] = [[] for _ in range(m + n + 1)]
+    buckets[0].append(0)
+    edge_ops = 0
+    for diag in range(m + n):
+        for cell in buckets[diag]:
+            u3, (i, j) = fwd3[cell], divmod(cell, n_cols)
+            ub = bounds.upper_bound(i, j)
+            if (u3[0] + ub[0], u3[1] + ub[1], u3[2] + ub[2]) < lb3:
+                continue
+            for i2, j2, s3 in _iter_s123_transitions(prob, ref_lens, cnv_by_start, m, n, i, j):
+                c3 = (u3[0] + s3[0], u3[1] + s3[1], u3[2] + s3[2])
+                ub2 = bounds.upper_bound(i2, j2)
+                if (c3[0] + ub2[0], c3[1] + ub2[1], c3[2] + ub2[2]) < lb3:
+                    continue
+                edge_ops += 1
+                if edge_ops > max_edges:
+                    return None
+                vc = i2 * n_cols + j2
+                if vc not in fwd3:
+                    if len(fwd3) >= max_states:
+                        return None
+                    fwd3[vc] = c3
+                    buckets[i2 + j2].append(vc)
+                elif c3 > fwd3[vc]:
+                    fwd3[vc] = c3
+
+    best3 = fwd3.get(m * n_cols + n)
+    if best3 is None:
+        return None
+    bwd3: dict[int, tuple[int, int, int]] = {m * n_cols + n: (0, 0, 0)}
+    for diag in range(m + n - 1, -1, -1):
+        for cell in buckets[diag]:
+            u3, (i, j) = fwd3[cell], divmod(cell, n_cols)
+            ub = bounds.upper_bound(i, j)
+            if (u3[0] + ub[0], u3[1] + ub[1], u3[2] + ub[2]) < best3:
+                continue
+            best_b = _NEG_INF_3
+            for i2, j2, s3 in _iter_s123_transitions(prob, ref_lens, cnv_by_start, m, n, i, j):
+                vb = bwd3.get(i2 * n_cols + j2)
+                if vb is not None:
+                    best_b = max(best_b, (s3[0] + vb[0], s3[1] + vb[1], s3[2] + vb[2]))
+            if best_b != _NEG_INF_3:
+                bwd3[cell] = best_b
+    return best3, fwd3, bwd3
+
+
+def _build_step_bitmasks(
+    ref_steps: Sequence[Step], branch_steps: Sequence[Step],
+) -> tuple[list[int], list[int]]:
+    """Assign each node_id an integer bit and return `(b_step_bits, q_step_bits)`."""
+    nid_to_bit: dict[str, int] = {}
+    b_bits = [0] * len(ref_steps)
+    for i, st in enumerate(ref_steps):
+        b_bits[i] = nid_to_bit.setdefault(st.node_id, 1 << len(nid_to_bit))
+    q_bits = [0] * len(branch_steps)
+    for j, st in enumerate(branch_steps):
+        q_bits[j] = nid_to_bit.setdefault(st.node_id, 1 << len(nid_to_bit))
+    return b_bits, q_bits
+
+
+def _span_bitmask(bits: Sequence[int], lo: int, hi: int) -> int:
+    """Compute bitmask union over `bits[lo:hi]`."""
+    mask = 0
+    for idx in range(lo, hi):
+        mask |= bits[idx]
+    return mask
+
+
+def _collect_kmer_side_spans(
+    hits: np.ndarray, h_arr: np.ndarray, cum_arr: np.ndarray,
+    step_bits: Sequence[int], k_pigeon: int,
+) -> tuple[dict[int, set[tuple[int, int]]], dict[int, int], dict[tuple[int, int], int]]:
+    """Map k-mer hashes on one axis to step intervals, span bitmasks, and required-bit intersections."""
+    los = (np.searchsorted(cum_arr, hits, side="right") - 1).tolist()
+    his = np.searchsorted(cum_arr, hits + k_pigeon, side="left").tolist()
+    by_h: dict[int, set[tuple[int, int]]] = collections.defaultdict(set)
+    req_and: dict[int, int] = {}
+    masks: dict[tuple[int, int], int] = {}
+    for h_val, lo, hi in zip(h_arr[hits].tolist(), los, his):
+        sp = (lo, hi)
+        by_h[h_val].add(sp)
+        m_val = masks.get(sp)
+        if m_val is None:
+            m_val = _span_bitmask(step_bits, lo, hi)
+            masks[sp] = m_val
+        req_and[h_val] = m_val if h_val not in req_and else (req_and[h_val] & m_val)
+    return by_h, req_and, masks
+
+
+def _collect_filtered_side_pair(
+    s_hits: np.ndarray, s_arr: np.ndarray, s_cum: np.ndarray, s_bits: Sequence[int],
+    l_hits: np.ndarray, l_arr: np.ndarray, l_cum: np.ndarray, l_bits: Sequence[int],
+    k_pigeon: int,
+) -> tuple[set[int], dict[int, set[tuple[int, int]]], dict[tuple[int, int], int], dict[int, set[tuple[int, int]]], dict[tuple[int, int], int]]:
+    """Index the smaller k-mer hit array first and filter the larger array by bit-disjointness."""
+    s_by_h, s_req, s_masks = _collect_kmer_side_spans(s_hits, s_arr, s_cum, s_bits, k_pigeon)
+    l_all = _span_bitmask(l_bits, 0, len(l_bits))
+    good_h = {h for h, req in s_req.items() if (l_all & ~req) != 0}
+    if not good_h:
+        return set(), {}, {}, {}, {}
+    if len(good_h) < len(s_by_h):
+        l_hits = l_hits[np.isin(l_arr[l_hits], np.fromiter(good_h, dtype=np.uint64, count=len(good_h)))]
+    l_by_h, _, l_masks = _collect_kmer_side_spans(l_hits, l_arr, l_cum, l_bits, k_pigeon)
+    return good_h, s_by_h, s_masks, l_by_h, l_masks
+
+
+def _find_disjoint_kmer_rects(
+    b_full: str, q_full: str, ref_cum: Sequence[int], q_cum: Sequence[int],
+    b_bits: Sequence[int], q_bits: Sequence[int], k_pigeon: int,
+) -> set[tuple[int, int, int, int]]:
+    """Build exact 64-bit k-mer inverted index and return disjoint hit rects `(bl, bh, ql, qh)`."""
+    bh_arr = _rolling_kmer_hashes_u64(b_full, k_pigeon)
+    qh_arr = _rolling_kmer_hashes_u64(q_full, k_pigeon)
+    if bh_arr.size == 0 or qh_arr.size == 0:
+        return set()
+    common_h = np.intersect1d(bh_arr, qh_arr)
+    if common_h.size == 0:
+        return set()
+
+    b_hits = np.flatnonzero(np.isin(bh_arr, common_h))
+    q_hits = np.flatnonzero(np.isin(qh_arr, common_h))
+    rc_arr, qc_arr = np.asarray(ref_cum, dtype=np.int64), np.asarray(q_cum, dtype=np.int64)
+    if b_hits.size <= q_hits.size:
+        good_h, b_by_h, b_masks, q_by_h, q_masks = _collect_filtered_side_pair(
+            b_hits, bh_arr, rc_arr, b_bits, q_hits, qh_arr, qc_arr, q_bits, k_pigeon,
+        )
+    else:
+        good_h, q_by_h, q_masks, b_by_h, b_masks = _collect_filtered_side_pair(
+            q_hits, qh_arr, qc_arr, q_bits, b_hits, bh_arr, rc_arr, b_bits, k_pigeon,
+        )
+    if not good_h:
+        return set()
+
+    rects: set[tuple[int, int, int, int]] = set()
+    for h_val in good_h:
+        b_spans, q_spans = b_by_h.get(h_val), q_by_h.get(h_val)
+        if not b_spans or not q_spans:
+            continue
+        for bl, bh in b_spans:
+            bm = b_masks[(bl, bh)]
+            for ql, qh in q_spans:
+                if (bm & q_masks[(ql, qh)]) == 0:
+                    rects.add((bl, bh, ql, qh))
+    return rects
+
+
+def _expand_homolog_candidates(
+    rects: set[tuple[int, int, int, int]] | None, m: int, n: int,
+    ref_cum: Sequence[int], q_cum: Sequence[int], b_bits: Sequence[int], q_bits: Sequence[int],
+    min_hom_bp: int, reach3: tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]] | None,
+    max_pair_checks: int,
+) -> tuple[set[tuple[int, int, int, int]], int, str | None]:
+    """Expand hit rectangles (or all disjoint spans when fallback) into candidate `(i1, i2, j1, j2)` tuples."""
+    cands: set[tuple[int, int, int, int]] = set()
+    if rects is None:
+        pair_checks = 0
+        for i1 in range(m):
+            b_nm = 0
+            for i2 in range(i1 + 1, m + 1):
+                b_nm |= b_bits[i2 - 1]
+                if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
+                    continue
+                for j1 in range(n):
+                    if (b_nm & q_bits[j1]) != 0:
+                        continue
+                    for j2 in range(j1 + 1, n + 1):
+                        if (b_nm & q_bits[j2 - 1]) != 0:
+                            break
+                        if q_cum[j2] - q_cum[j1] < min_hom_bp:
+                            continue
+                        pair_checks += 1
+                        if pair_checks > max_pair_checks:
+                            return cands, pair_checks, f"homolog_pair_limit({pair_checks}>{max_pair_checks})"
+                        cands.add((i1, i2, j1, j2))
+        return cands, pair_checks, None
+
+    if reach3 is not None:
+        best3, fwd3, bwd3 = reach3
+        n_cols = n + 1
+        fwd_js: list[list[int]] = [[] for _ in range(m + 1)]
+        for cell in fwd3:
+            fi, fj = divmod(cell, n_cols)
+            fwd_js[fi].append(fj)
+        for lst in fwd_js:
+            lst.sort()
+        bwd_js: list[list[int]] = [[] for _ in range(m + 1)]
+        for cell in bwd3:
+            bi, bj = divmod(cell, n_cols)
+            bwd_js[bi].append(bj)
+        for lst in bwd_js:
+            lst.sort()
+        for bl, bh, ql, qh in sorted(rects):
+            for i1 in range(bl + 1):
+                j1s = [j1 for j1 in fwd_js[i1] if j1 <= ql]
+                if not j1s:
+                    continue
+                for i2 in range(bh, m + 1):
+                    if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
+                        continue
+                    b_nm = _span_bitmask(b_bits, i1, i2)
+                    j2s = [j2 for j2 in bwd_js[i2] if j2 >= qh]
+                    if not j2s:
+                        continue
+                    for j1 in j1s:
+                        if (b_nm & q_bits[j1]) != 0:
+                            continue
+                        f3 = fwd3[i1 * n_cols + j1]
+                        for j2 in j2s:
+                            if q_cum[j2] - q_cum[j1] < min_hom_bp:
+                                continue
+                            b3 = bwd3[i2 * n_cols + j2]
+                            if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
+                                continue
+                            if (_span_bitmask(q_bits, j1, j2) & b_nm) == 0:
+                                cands.add((i1, i2, j1, j2))
+        if len(cands) > max_pair_checks:
+            return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+        return cands, len(cands), None
+
+    for bl, bh, ql, qh in sorted(rects):
+        for i1 in range(bl + 1):
+            b_nm = _span_bitmask(b_bits, i1, bh - 1)
+            for i2 in range(bh, m + 1):
+                b_nm |= b_bits[i2 - 1]
+                if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
+                    continue
+                for j1 in range(ql + 1):
+                    if (b_nm & q_bits[j1]) != 0:
+                        continue
+                    q_nm = _span_bitmask(q_bits, j1, qh - 1)
+                    if (b_nm & q_nm) != 0:
+                        continue
+                    for j2 in range(qh, n + 1):
+                        if (b_nm & q_bits[j2 - 1]) != 0:
+                            break
+                        if q_cum[j2] - q_cum[j1] >= min_hom_bp:
+                            cands.add((i1, i2, j1, j2))
+                            if len(cands) > max_pair_checks:
+                                return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+    return cands, len(cands), None
+
+
+def _eval_homolog_cov(
+    i1: int, i2: int, j1: int, j2: int, b_full: str, q_full: str,
+    ref_cum: Sequence[int], q_cum: Sequence[int], cfg: ShadowSolverConfig, min_hom_bp: int,
+    cov_cache: dict[tuple[int, int, int, int], tuple[list[tuple[int, int]], int]],
+    seq_cov_cache: dict[tuple[str, str], tuple[list[tuple[int, int]], int]],
+    aligner_cache_by_b: dict[str, list[Any]], state: list[int],
+    kmer_pairs: set[tuple[int, int, int, int]] | None,
+) -> tuple[list[tuple[int, int]], int, bool]:
+    """Evaluate exact homologous coverage for `(i1..i2, j1..j2)` with caching and budget guard."""
+    ck = (i1, i2, j1, j2)
+    cached = cov_cache.get(ck)
+    if cached is not None:
+        return cached[0], cached[1], False
+    bs0, be0, qs0, qe0 = ref_cum[i1], ref_cum[i2], q_cum[j1], q_cum[j2]
+    b_len, q_len = be0 - bs0, qe0 - qs0
+    if b_len <= 0 or q_len <= 0:
+        cov_cache[ck] = ([], 0)
+        return [], 0, False
+    if b_len == q_len and b_full[bs0:be0] == q_full[qs0:qe0]:
+        res = ([(0, b_len)], b_len)
+        cov_cache[ck] = res
+        return res[0], res[1], False
+    if kmer_pairs is not None and (q_len < min_hom_bp or ck not in kmer_pairs):
+        cov_cache[ck] = ([], 0)
+        return [], 0, False
+    b_seq, q_seq = b_full[bs0:be0], q_full[qs0:qe0]
+    seq_cached = seq_cov_cache.get((b_seq, q_seq))
+    if seq_cached is not None:
+        cov_cache[ck] = seq_cached
+        return seq_cached[0], seq_cached[1], False
+    state[0] += 1
+    if state[0] > cfg.max_homolog_align_calls:
+        return [], 0, True
+    ac = aligner_cache_by_b.setdefault(b_seq, [None, None])
+    ivs = covered_ref_intervals_from_branch(
+        branch_seq_up=q_seq, backbone_seq_up=b_seq, min_sv_len=cfg.min_sv_len,
+        cluster_id=cfg.cluster_id, cluster_win_id=cfg.cluster_win_id, aligner_cache=ac,
+    )
+    res = (ivs, sum(e - s for s, e in ivs))
+    seq_cov_cache[(b_seq, q_seq)] = res
+    cov_cache[ck] = res
+    return res[0], res[1], False
+
+
+def _compute_homolog_blocks_exact(
+    prob: WindowProblem, ref_lens: Sequence[int], ref_cum: Sequence[int],
+    q_lens: Sequence[int], q_cum: Sequence[int],
+    cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]],
+    cfg: ShadowSolverConfig, max_states: int, max_edges: int, min_hom_bp: int,
+    *, use_reach3: bool = True,
+) -> tuple[list[_TransitionEdge], float, str | None]:
+    """Enumerate boundary-tight cross-node HOMOLOG_BLOCKs using an exact 64-bit k-mer index."""
+    t0 = time.perf_counter()
+    m, n = len(prob.ref_steps), len(prob.branch_steps)
+    if m == 0 or n == 0 or min_hom_bp <= 0 or ref_cum[m] < min_hom_bp or q_cum[n] < min_hom_bp:
+        return [], 0.0, None
+    b_full = "".join(_step_seq(st, prob.nodes).upper() for st in prob.ref_steps)
+    q_full = "".join(_step_seq(st, prob.nodes).upper() for st in prob.branch_steps)
+    if not b_full or not q_full:
+        return [], 0.0, None
+
+    b_bits, q_bits = _build_step_bitmasks(prob.ref_steps, prob.branch_steps)
+    k_pigeon = _guaranteed_exact_seed_len(min_hom_bp, cfg.cluster_id) if (min_hom_bp >= 6 and cfg.cluster_id > 0.5) else 0
+    rects: set[tuple[int, int, int, int]] | None = None
+    reach3 = None
+    use_kmer = cfg.max_homolog_align_calls > 0 and k_pigeon >= 6 and len(b_full) >= k_pigeon and len(q_full) >= k_pigeon
+    if use_kmer:
+        est_bytes = 24 * (len(b_full) + len(q_full)) + 65_536
+        if est_bytes > cfg.max_homolog_index_bytes:
+            return [], (time.perf_counter() - t0) * 1000.0, f"homolog_index_mem_limit({est_bytes}>{cfg.max_homolog_index_bytes})"
+        rects = _find_disjoint_kmer_rects(b_full, q_full, ref_cum, q_cum, b_bits, q_bits, k_pigeon)
+        if not rects:
+            return [], (time.perf_counter() - t0) * 1000.0, None
+        if use_reach3:
+            est_pairs = 0
+            for bl, bh, ql, qh in rects:
+                est_pairs += (bl + 1) * (m - bh + 1) * (ql + 1) * (n - qh + 1)
+                if est_pairs > 32:
+                    break
+            if est_pairs > 32:
+                reach3 = _compute_s123_reachability(prob, ref_lens, q_lens, cnv_by_start, max_states, max_edges)
+
+    cands, _, pair_fb = _expand_homolog_candidates(
+        rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom_bp, reach3, cfg.max_homolog_pair_checks,
+    )
+    if pair_fb is not None:
+        return [], (time.perf_counter() - t0) * 1000.0, pair_fb
+
+    cov_cache: dict[tuple[int, int, int, int], tuple[list[tuple[int, int]], int]] = {}
+    seq_cov_cache: dict[tuple[str, str], tuple[list[tuple[int, int]], int]] = {}
+    aligner_cache_by_b: dict[str, list[Any]] = {}
+    align_state, bp0 = [0], prob.ref_bp_offset
+    kmer_ok_set = cands if (use_kmer and reach3 is None) else None
+    edges: list[_TransitionEdge] = []
+    for i1, i2, j1, j2 in sorted(cands):
+        ivs, cbp, over = _eval_homolog_cov(
+            i1, i2, j1, j2, b_full, q_full, ref_cum, q_cum, cfg, min_hom_bp,
+            cov_cache, seq_cov_cache, aligner_cache_by_b, align_state, kmer_ok_set,
+        )
+        if over:
+            return [], (time.perf_counter() - t0) * 1000.0, f"homolog_align_limit({align_state[0]}>{cfg.max_homolog_align_calls})"
+        b_total = ref_cum[i2] - ref_cum[i1]
+        if cbp < min_hom_bp or not any(min(e, ref_lens[i1]) > s for s, e in ivs) or not any(e > max(s, b_total - ref_lens[i2 - 1]) for s, e in ivs):
+            continue
+        if j2 - j1 > 1:
+            _, cbp_nf, over_nf = _eval_homolog_cov(
+                i1, i2, j1 + 1, j2, b_full, q_full, ref_cum, q_cum, cfg, min_hom_bp,
+                cov_cache, seq_cov_cache, aligner_cache_by_b, align_state, kmer_ok_set,
+            )
+            if over_nf:
+                return [], (time.perf_counter() - t0) * 1000.0, f"homolog_align_limit({align_state[0]}>{cfg.max_homolog_align_calls})"
+            if cbp_nf >= cbp:
+                continue
+            _, cbp_nl, over_nl = _eval_homolog_cov(
+                i1, i2, j1, j2 - 1, b_full, q_full, ref_cum, q_cum, cfg, min_hom_bp,
+                cov_cache, seq_cov_cache, aligner_cache_by_b, align_state, kmer_ok_set,
+            )
+            if over_nl:
+                return [], (time.perf_counter() - t0) * 1000.0, f"homolog_align_limit({align_state[0]}>{cfg.max_homolog_align_calls})"
+            if cbp_nl >= cbp:
+                continue
+        rem_abs = tuple((bp0 + ref_cum[i1] + rs, bp0 + ref_cum[i1] + re) for rs, re in subtract_intervals([(0, b_total)], ivs) if re > rs)
+        edges.append(_TransitionEdge(
+            "HOMOLOG_BLOCK", i1, i2, j1, j2, (0, 0, 0, 2 * cbp, 0, -(1 + len(rem_abs))),
+            hom_residual_dels_abs=rem_abs, hom_cov_bp=cbp,
+        ))
+    return edges, (time.perf_counter() - t0) * 1000.0, None
+
+
 def _iter_transitions(
     ctx: _DPContext, i: int, j: int, mode: int, *, include_del: bool = True, with_edge: bool = False,
 ) -> list[tuple[int, int, int, ScoreTuple, _TransitionEdge | None]]:
@@ -416,10 +1000,12 @@ def _iter_transitions(
             kind: Literal["STEP_MATCH", "INV_STEP_MATCH"] = "STEP_MATCH" if sb.orient == sq.orient else "INV_STEP_MATCH"
             sc = (2 * lb, lb, 0, 0, 0, 0) if kind == "STEP_MATCH" else (0, 0, 2 * lb, 0, 0, 0)
             out.append((i + 1, j + 1, 0, sc, _TransitionEdge(kind, i, i + 1, j, j + 1, sc) if with_edge else None))
-        for e in ctx.cnv_by_start.get((i, j), ()):
-            out.append((e.i2, e.j2, 0, e.base_score, e if with_edge else None))
-        for e in ctx.hom_by_start.get((i, j), ()):
-            out.append((e.i2, e.j2, 0, e.base_score, e if with_edge else None))
+        if ctx.cnv_by_start:
+            for e in ctx.cnv_by_start.get((i, j), ()):
+                out.append((e.i2, e.j2, 0, e.base_score, e if with_edge else None))
+        if ctx.hom_by_start:
+            for e in ctx.hom_by_start.get((i, j), ()):
+                out.append((e.i2, e.j2, 0, e.base_score, e if with_edge else None))
     return out
 
 
@@ -435,11 +1021,14 @@ def _compute_beam_lower_bound(ctx: _DPContext) -> ScoreTuple:
             continue
         if diag == m + n:
             return max([best_lb, *layer.values()])
-        ranked = sorted(
-            layer.items(),
-            key=lambda kv: _add_score(kv[1], ctx.bounds.upper_bound((kv[0] // 3) // n_cols, (kv[0] // 3) % n_cols)),
-            reverse=True,
-        )[:_BEAM_WIDTH]
+        if len(layer) <= _BEAM_WIDTH:
+            ranked = list(layer.items())
+        else:
+            ranked = sorted(
+                layer.items(),
+                key=lambda kv: _add_score(kv[1], ctx.bounds.upper_bound((kv[0] // 3) // n_cols, (kv[0] // 3) % n_cols)),
+                reverse=True,
+            )[:_BEAM_WIDTH]
         for sid, u_sc in ranked:
             cell, mode = divmod(sid, 3)
             i, j = divmod(cell, n_cols)
@@ -590,6 +1179,16 @@ def _build_opt_graph(
     ), None
 
 
+def _pattern_run_lengths(seqs: Sequence[str], pat: tuple[str, ...], phase: int) -> list[int]:
+    """Precompute `runs[idx]`: max contiguous steps from `idx` matching `pat[(k - phase) % len(pat)]`."""
+    n_seq, p_len = len(seqs), len(pat)
+    runs = [0] * (n_seq + 1)
+    for idx in range(n_seq - 1, -1, -1):
+        if seqs[idx] == pat[(idx - phase) % p_len]:
+            runs[idx] = 1 + runs[idx + 1]
+    return runs
+
+
 def _verify_opt_graph_replay(prob: WindowProblem, graph: _OptGraph) -> tuple[bool, bool]:
     """Verify partition & replay across ALL paths in `OptGraph` in O(|E|) time."""
     if not graph.sinks or graph.total_ways < 1:
@@ -597,6 +1196,8 @@ def _verify_opt_graph_replay(prob: WindowProblem, graph: _OptGraph) -> tuple[boo
     n_cols = graph.n + 1
     q_seqs = [_step_seq(st, prob.nodes).upper() for st in prob.branch_steps]
     b_seqs = [_step_seq(st, prob.nodes).upper() for st in prob.ref_steps]
+    b_run_cache: dict[tuple[tuple[str, ...], int], list[int]] = {}
+    q_run_cache: dict[tuple[tuple[str, ...], int], list[int]] = {}
     for u in graph.nodes_topo:
         ui, uj = divmod(u // 3, n_cols)
         for v, e in graph.opt_adj.get(u, ()):
@@ -617,9 +1218,22 @@ def _verify_opt_graph_replay(prob: WindowProblem, graph: _OptGraph) -> tuple[boo
                 p_len = len(e.unit_tokens)
                 if p_len == 0 or (e.i2 - e.i1) != e.k_ref * p_len or (e.j2 - e.j1) != e.k_alt * p_len:
                     return True, False
+                b_pat = tuple(b_seqs[e.i1 : e.i1 + p_len])
                 sh = e.rot_shift % p_len
-                if "".join(b_seqs[e.i1 + sh : e.i1 + p_len] + b_seqs[e.i1 : e.i1 + sh]) * e.k_alt != "".join(q_seqs[e.j1 : e.j2]):
-                    return True, False
+                q_pat = tuple(b_pat[sh:] + b_pat[:sh])
+                bk = (b_pat, e.i1 % p_len)
+                br = b_run_cache.get(bk)
+                if br is None:
+                    br = _pattern_run_lengths(b_seqs, b_pat, e.i1 % p_len)
+                    b_run_cache[bk] = br
+                qk = (q_pat, e.j1 % p_len)
+                qr = q_run_cache.get(qk)
+                if qr is None:
+                    qr = _pattern_run_lengths(q_seqs, q_pat, e.j1 % p_len)
+                    q_run_cache[qk] = qr
+                if br[e.i1] < e.i2 - e.i1 or qr[e.j1] < e.j2 - e.j1:
+                    if "".join(q_pat) * e.k_alt != "".join(q_seqs[e.j1 : e.j2]):
+                        return True, False
     return True, True
 
 
@@ -633,19 +1247,32 @@ def _edge_del_rel_ivs(e: _TransitionEdge, ref_cum: Sequence[int], bp0: int) -> t
 
 
 def _collect_del_ways_exact(graph: _OptGraph, ref_cum: Sequence[int], bp0: int) -> dict[tuple[int, int], int]:
-    """Compute exact optimal-path counts for every maximal merged DEL interval in O(|E|)."""
+    """Compute exact optimal-path counts for every maximal merged DEL interval across `INS` bridges."""
     n_cols = graph.n + 1
-    in_ends: dict[int, set[int]] = collections.defaultdict(set)
-    out_starts: dict[int, set[int]] = collections.defaultdict(set)
+    in_ends_bp: set[int] = set()
+    out_starts_bp: set[int] = set()
     for u in graph.nodes_topo:
+        u_bp = ref_cum[(u // 3) // n_cols]
         for v, e in graph.opt_adj.get(u, ()):
             ivs = _edge_del_rel_ivs(e, ref_cum, bp0)
             if ivs:
-                out_starts[u].add(ivs[0][0])
-                in_ends[v].add(ivs[-1][1])
-    touch_nodes = {u for u in graph.nodes_topo if (u in in_ends) and (u in out_starts) and (in_ends[u] & out_starts[u])}
+                if ivs[0][0] == u_bp:
+                    out_starts_bp.add(u)
+                if ivs[-1][1] == ref_cum[(v // 3) // n_cols]:
+                    in_ends_bp.add(v)
+    can_extend: set[int] = set()
+    for u in reversed(graph.nodes_topo):
+        if u in out_starts_bp:
+            can_extend.add(u)
+            continue
+        u_bp = ref_cum[(u // 3) // n_cols]
+        for v, e in graph.opt_adj.get(u, ()):
+            if v in can_extend and ref_cum[(v // 3) // n_cols] == u_bp and not _edge_del_rel_ivs(e, ref_cum, bp0):
+                can_extend.add(u)
+                break
+
     del_ways: dict[tuple[int, int], int] = collections.defaultdict(int)
-    if not touch_nodes:
+    if not any(u in in_ends_bp and u in can_extend for u in graph.nodes_topo):
         for u in graph.nodes_topo:
             wu = graph.ways_in.get(u, 0)
             for v, e in graph.opt_adj.get(u, ()):
@@ -660,7 +1287,16 @@ def _collect_del_ways_exact(graph: _OptGraph, ref_cum: Sequence[int], bp0: int) 
         u_bp = ref_cum[(u // 3) // n_cols]
         for open_s, cnt in split_by_node.get(u, {}).items():
             for v, e in graph.opt_adj.get(u, ()):
-                w_out, ivs, cur_open = graph.ways_out.get(v, 0), _edge_del_rel_ivs(e, ref_cum, bp0), open_s
+                w_out, v_bp = graph.ways_out.get(v, 0), ref_cum[(v // 3) // n_cols]
+                ivs, cur_open = _edge_del_rel_ivs(e, ref_cum, bp0), open_s
+                if not ivs:
+                    if cur_open is not None and v_bp == u_bp and v in can_extend:
+                        split_by_node[v][cur_open] += cnt
+                    else:
+                        if cur_open is not None:
+                            del_ways[(cur_open, u_bp)] += cnt * w_out
+                        split_by_node[v][None] += cnt
+                    continue
                 for idx, (rs, re) in enumerate(ivs):
                     if not (cur_open is not None and idx == 0 and rs == u_bp):
                         if cur_open is not None:
@@ -669,17 +1305,11 @@ def _collect_del_ways_exact(graph: _OptGraph, ref_cum: Sequence[int], bp0: int) 
                     if idx + 1 < len(ivs):
                         del_ways[(cur_open, re)] += cnt * w_out
                         cur_open = None
-                if not ivs and cur_open is not None:
-                    del_ways[(cur_open, u_bp)] += cnt * w_out
-                    cur_open = None
-                if cur_open is not None:
-                    v_bp = ref_cum[(v // 3) // n_cols]
-                    if v in touch_nodes and v_bp in out_starts[v] and ivs[-1][1] == v_bp:
-                        split_by_node[v][cur_open] += cnt
-                    else:
-                        del_ways[(cur_open, ivs[-1][1])] += cnt * w_out
-                        split_by_node[v][None] += cnt
+                if cur_open is not None and ivs[-1][1] == v_bp and v in can_extend:
+                    split_by_node[v][cur_open] += cnt
                 else:
+                    if cur_open is not None:
+                        del_ways[(cur_open, ivs[-1][1])] += cnt * w_out
                     split_by_node[v][None] += cnt
     return del_ways
 
@@ -902,19 +1532,20 @@ def _solve_optgraph_subproblem(
     full_prob: WindowProblem, sb_off: int, sq_off: int, sub_prob: WindowProblem,
     cfg: ShadowSolverConfig, max_states: int, max_edges: int, min_hom_bp: int,
 ) -> _SubMeta:
-    """Solve one subproblem using sparse OptGraph + O(|E|) path-count consensus."""
+    """Solve one subproblem using O(L) empty-side fast path or sparse OptGraph."""
     t_start = time.perf_counter()
-    m, n = len(sub_prob.ref_steps), len(sub_prob.branch_steps)
     ref_lens, ref_cum = _cum_bp_for_steps(sub_prob.ref_steps, sub_prob.nodes)
     q_lens, q_cum = _cum_bp_for_steps(sub_prob.branch_steps, sub_prob.nodes)
-    if m == 0 and n == 0:
-        r0 = WindowCoreResult(_ZERO_SCORE, 1, (), (), (), False, (), (), True, True, 0, 0.0, (time.perf_counter() - t_start) * 1000.0)
-        return _SubMeta(r0, (), False, False, (), ())
+    empty_meta = _solve_empty_side_fast_path(sub_prob, cfg, ref_cum, q_cum, t_start)
+    if empty_meta is not None:
+        return empty_meta
 
     cnv_by_start, n_cnv, cnv_fb = _enumerate_tandem_cnv_edges(full_prob, sub_prob.ref_steps, sub_prob.branch_steps, sb_off, sq_off, cfg, max_edges)
     if cnv_fb is not None:
         return _SubMeta(_fail_closed(sub_prob, ref_cum, cnv_fb, n_edges=n_cnv, t_start=t_start), (), False, False, (), ())
-    hom_edges, hom_ms, hom_fb = _compute_homolog_blocks(sub_prob, ref_lens, ref_cum, cfg, min_hom_bp_override=min_hom_bp)
+    hom_edges, hom_ms, hom_fb = _compute_homolog_blocks_exact(
+        sub_prob, ref_lens, ref_cum, q_lens, q_cum, cnv_by_start, cfg, max_states, max_edges, min_hom_bp,
+    )
     if hom_fb is not None:
         return _SubMeta(_fail_closed(sub_prob, ref_cum, hom_fb, n_edges=n_cnv, hom_ms=hom_ms, t_start=t_start), (), False, False, (), ())
     hom_by_start: dict[tuple[int, int], list[_TransitionEdge]] = collections.defaultdict(list)
@@ -925,7 +1556,7 @@ def _solve_optgraph_subproblem(
         return _SubMeta(_fail_closed(sub_prob, ref_cum, f"edge_limit({n_cand}>{max_edges})", n_edges=n_cand, hom_ms=hom_ms, t_start=t_start), (), False, False, (), ())
 
     bounds = _build_suffix_bounds(sub_prob.ref_steps, sub_prob.branch_steps, ref_lens, q_lens, cnv_by_start, hom_by_start)
-    ctx = _DPContext(sub_prob, m, n, ref_lens, ref_cum, q_cum, cnv_by_start, hom_by_start, bounds)
+    ctx = _DPContext(sub_prob, len(sub_prob.ref_steps), len(sub_prob.branch_steps), ref_lens, ref_cum, q_cum, cnv_by_start, hom_by_start, bounds)
     opt_score, fwd, bwd, bwd_del_exit, dp_fb = _run_sparse_fwd_bwd(ctx, _compute_beam_lower_bound(ctx), max_states, max_edges)
     if dp_fb is not None:
         return _SubMeta(_fail_closed(sub_prob, ref_cum, dp_fb, n_edges=n_cand, hom_ms=hom_ms, t_start=t_start), (), False, False, (), ())
@@ -1053,21 +1684,28 @@ def _stitch_mandatory_segments(
 
 def solve_window_core(
     prob: WindowProblem, cfg: ShadowSolverConfig | None = None, *,
-    max_states: int | None = None, max_edges: int | None = None, min_hom_bp_override: int | None = None,
+    max_states: int | None = None, max_edges: int | None = None,
+    min_hom_bp_override: int | None = None, allow_mandatory_split: bool = True,
 ) -> WindowCoreResult:
     """Solve a local SV window via O(L) pure-array fast path or compressed-sparse OptGraph."""
-    eff_cfg = cfg or ShadowSolverConfig()
-    eff_s = max_states if max_states is not None else (eff_cfg.dag_max_state_cells * 3 if eff_cfg.dag_max_state_cells != ShadowSolverConfig.dag_max_state_cells else _DEFAULT_CORE_MAX_STATES)
-    eff_e = max_edges if max_edges is not None else (eff_cfg.dag_max_edges if eff_cfg.dag_max_edges != ShadowSolverConfig.dag_max_edges else _DEFAULT_CORE_MAX_EDGES)
+    eff_cfg = cfg or _DEFAULT_SHADOW_CFG
+    eff_s = max_states if max_states is not None else (eff_cfg.dag_max_state_cells * 3 if eff_cfg.dag_max_state_cells != _DEFAULT_SHADOW_CFG.dag_max_state_cells else _DEFAULT_CORE_MAX_STATES)
+    eff_e = max_edges if max_edges is not None else (eff_cfg.dag_max_edges if eff_cfg.dag_max_edges != _DEFAULT_SHADOW_CFG.dag_max_edges else _DEFAULT_CORE_MAX_EDGES)
     t_start = time.perf_counter()
     ref_lens, ref_cum = _cum_bp_for_steps(prob.ref_steps, prob.nodes)
     q_lens, q_cum = _cum_bp_for_steps(prob.branch_steps, prob.nodes)
 
+    empty_meta = _solve_empty_side_fast_path(prob, eff_cfg, ref_cum, q_cum, t_start)
+    if empty_meta is not None:
+        return empty_meta.result
     fast = _solve_pure_tandem_array(prob, eff_cfg, ref_lens, q_lens, t_start)
     if fast is not None:
         return fast
-    m_segs = _find_mandatory_segments(prob.ref_steps, prob.branch_steps, ref_lens)
     eff_min_hom = min_hom_bp_override if min_hom_bp_override is not None else min(19, ref_cum[len(prob.ref_steps)])
+    rot_fast = _solve_rotated_equal_copy_array(prob, eff_cfg, ref_lens, q_lens, eff_min_hom, t_start)
+    if rot_fast is not None:
+        return rot_fast
+    m_segs = _find_mandatory_segments(prob.ref_steps, prob.branch_steps, ref_lens) if allow_mandatory_split else []
     if m_segs:
         return _stitch_mandatory_segments(prob, m_segs, ref_cum, q_cum, eff_cfg, eff_s, eff_e, eff_min_hom, t_start)
     return _solve_optgraph_subproblem(prob, 0, 0, prob, eff_cfg, eff_s, eff_e, eff_min_hom).result
