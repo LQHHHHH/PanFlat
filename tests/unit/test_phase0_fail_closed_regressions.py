@@ -56,6 +56,8 @@ def _solve_window_pair(
     *,
     ref_spec: tuple[Step, ...] | None = None,
     alt_spec: tuple[Step, ...] | None = None,
+    max_states: int | None = None,
+    max_edges: int | None = None,
 ):
     rs = ref_spec if ref_spec is not None else tuple(Step(c, "+") for c in ref_str)
     qs = alt_spec if alt_spec is not None else tuple(Step(c, "+") for c in alt_str)
@@ -76,9 +78,11 @@ def _solve_window_pair(
         ref_step_ranges=ranges,
     )
     prob = WindowProblem(rs, qs, nodes, ref_rank_offset=1, ref_bp_offset=l_bp)
-    dag = solve_window_dag(prob, _RELAXED_DAG_CFG)
-    assert dag.fallback_reason is None
-    assert dag.replay_verified and dag.single_consumption_verified
+    dag = None
+    if max_states is None and max_edges is None:
+        dag = solve_window_dag(prob, _RELAXED_DAG_CFG)
+        assert dag.fallback_reason is None
+        assert dag.replay_verified and dag.single_consumption_verified
     fb = lin._solve_window_fallback_on_slices(
         r_slice=rs,
         b_slice=qs,
@@ -90,6 +94,8 @@ def _solve_window_pair(
         fb_reason="phase0_regression",
         graph=graph,
         config=ShadowSolverConfig(),
+        max_states=max_states,
+        max_edges=max_edges,
     )
     return dag, fb
 
@@ -148,14 +154,21 @@ def test_bug1_deferred_surplus_ref_copies_suspend_del_consensus(tmp_path: Path) 
     assert dag.has_del_ambiguity is True
     assert dag.unambiguous_cnvs == ()
 
-    assert fb.solve_status == "unresolved"
-    assert "step_edge_limit" in fb.fallback_stop_reasons
-    assert fb.del_consensus_suspended is True
-    assert fb.has_del_ambiguity is True
-    assert fb.unambiguous_dels == dag.unambiguous_dels == ()
-    assert fb.unambiguous_cnvs == dag.unambiguous_cnvs == ()
-    assert fb.unknown_ref_rank_spans == ((1, 69),)
-    assert fb.unknown_query_rank_spans == ((0, 61),)
+    assert fb.solve_status == "complete"
+    assert fb.del_consensus_suspended is False
+    assert_backend_results_equal(dag, fb, check_score=True, label="bug1_complete")
+
+    _, fb_lim = _solve_window_pair(
+        "A" * 68, "A" * 30 + "X" + "A" * 30, nodes, max_edges=50
+    )
+    assert fb_lim.solve_status == "unresolved"
+    assert any(r.startswith("edge_limit") for r in fb_lim.fallback_stop_reasons)
+    assert fb_lim.del_consensus_suspended is True
+    assert fb_lim.has_del_ambiguity is True
+    assert fb_lim.unambiguous_dels == ()
+    assert fb_lim.unambiguous_cnvs == ()
+    assert fb_lim.unknown_ref_rank_spans == ((1, 69),)
+    assert fb_lim.unknown_query_rank_spans == ((0, 61),)
 
     fb_evs = _run_pipeline_events(
         tmp_path,
@@ -184,33 +197,53 @@ def test_bug1_variants_fail_closed_and_preserve_separable_cnv() -> None:
     dag_ab, fb_ab = _solve_window_pair("AB" * 52, "AB" * 20 + "X" + "AB" * 20, nodes)
     assert dag_ab.n_optimal_paths == 81
     assert dag_ab.unambiguous_dels == ()
-    assert fb_ab.solve_status == "unresolved"
-    assert fb_ab.del_consensus_suspended is True
-    assert fb_ab.unambiguous_dels == ()
+    assert_backend_results_equal(dag_ab, fb_ab, check_score=True, label="bug1_ab")
+    _, fb_ab_lim = _solve_window_pair(
+        "AB" * 52, "AB" * 20 + "X" + "AB" * 20, nodes, max_edges=50
+    )
+    assert fb_ab_lim.solve_status == "unresolved"
+    assert fb_ab_lim.del_consensus_suspended is True
+    assert fb_ab_lim.unambiguous_dels == ()
 
-    # Surplus ref copies + trailing D: fallback must not emit false split DELs.
-    _, fb_d = _solve_window_pair("A" * 68 + "D", "A" * 30 + "X" + "A" * 30, nodes)
-    assert fb_d.del_consensus_suspended is True
-    assert fb_d.unambiguous_dels == ()
+    # Surplus ref copies + trailing D: exact solve matches DAG and tight budget fails closed without false split DELs.
+    dag_d, fb_d = _solve_window_pair("A" * 68 + "D", "A" * 30 + "X" + "A" * 30, nodes)
+    assert_backend_results_equal(dag_d, fb_d, check_score=True, label="bug1_d")
+    _, fb_d_lim = _solve_window_pair(
+        "A" * 68 + "D", "A" * 30 + "X" + "A" * 30, nodes, max_edges=50
+    )
+    assert fb_d_lim.del_consensus_suspended is True
+    assert fb_d_lim.unambiguous_dels == ()
 
-    # Surplus query copies with competing non-deferred CNV must not claim complete saturation.
+    # Surplus query copies with competing non-deferred CNV: exact solve matches DAG and tight budget fails closed.
     dag_q, fb_q = _solve_window_pair("AZ" * 16 + "EE", "AW" * 16 + "EEE" + "AZ" * 16, nodes)
     assert dag_q.unambiguous_cnvs == (
         WindowCNVObservation(33, 35, (("E", "+"),), 80, 2, 3, True),
     )
-    assert fb_q.del_consensus_suspended is True
-    assert "step_edge_limit" in fb_q.fallback_stop_reasons
+    assert_backend_results_equal(dag_q, fb_q, check_score=True, label="bug1_q")
+    _, fb_q_lim = _solve_window_pair(
+        "AZ" * 16 + "EE", "AW" * 16 + "EEE" + "AZ" * 16, nodes, max_edges=50
+    )
+    assert fb_q_lim.del_consensus_suspended is True
+    assert any(r.startswith("edge_limit") for r in fb_q_lim.fallback_stop_reasons)
 
-    # Independent E^2 -> E^3 strictly after A^68 on both axes is preserved.
+    # Independent E^2 -> E^3 strictly after A^68 on both axes is preserved (complete and partial under tight budget).
     dag_e, fb_e = _solve_window_pair(
         "A" * 68 + "EE", "A" * 30 + "X" + "A" * 30 + "EEE", nodes
     )
     exp_e = (WindowCNVObservation(69, 71, (("E", "+"),), 80, 2, 3, True),)
     assert dag_e.unambiguous_cnvs == exp_e
-    assert fb_e.solve_status == "partial"
-    assert fb_e.del_consensus_suspended is True
-    assert fb_e.unambiguous_dels == ()
-    assert fb_e.unambiguous_cnvs == exp_e
+    assert_backend_results_equal(dag_e, fb_e, check_score=True, label="bug1_e")
+
+    nodes_m = {**nodes, "M": make_complex_seq(80, 107)}
+    _, fb_e_part = _solve_window_pair(
+        "A" * 68 + "MEE", "A" * 30 + "X" + "A" * 30 + "MEEE", nodes_m, max_edges=50
+    )
+    assert fb_e_part.solve_status == "partial"
+    assert fb_e_part.del_consensus_suspended is True
+    assert fb_e_part.unambiguous_dels == ()
+    assert fb_e_part.unambiguous_cnvs == (
+        WindowCNVObservation(70, 72, (("E", "+"),), 80, 2, 3, True),
+    )
 
 
 def test_bug2_2d_crossing_suppresses_false_cnv_b(tmp_path: Path) -> None:
@@ -224,14 +257,18 @@ def test_bug2_2d_crossing_suppresses_false_cnv_b(tmp_path: Path) -> None:
     assert dag.unambiguous_cnvs == ()
     assert dag.unambiguous_dels == ()
 
-    assert fb.solve_status == "unresolved"
-    assert "step_edge_limit" in fb.fallback_stop_reasons
-    assert fb.del_consensus_suspended is True
-    assert fb.unambiguous_cnvs == dag.unambiguous_cnvs == ()
-    assert fb.unambiguous_dels == dag.unambiguous_dels == ()
-    assert fb.unknown_ref_rank_spans == ((1, 65),)
-    assert fb.unknown_query_rank_spans == ((0, 64),)
-    assert (63, 65, (("B", "+"),)) in fb.ambiguous_cnv_loci
+    assert fb.solve_status == "complete"
+    assert fb.del_consensus_suspended is False
+    assert_backend_results_equal(dag, fb, check_score=True, label="bug2_complete")
+
+    _, fb_lim = _solve_window_pair(ref_s, alt_s, nodes, max_states=10)
+    assert fb_lim.solve_status == "unresolved"
+    assert any(r.startswith("state_limit") for r in fb_lim.fallback_stop_reasons)
+    assert fb_lim.del_consensus_suspended is True
+    assert fb_lim.unambiguous_cnvs == ()
+    assert fb_lim.unambiguous_dels == ()
+    assert fb_lim.unknown_ref_rank_spans == ((1, 65),)
+    assert fb_lim.unknown_query_rank_spans == ((0, 65),)
 
     # Single-sample pipeline parity with solve_window_dag
     fb_evs = _run_pipeline_events(
@@ -268,9 +305,15 @@ def test_bug2_2d_crossing_also_filters_equal_inv_and_one_axis_separable() -> Non
     # Crossing EQUAL CC: ref [63, 65) after A, query [0, 2) before A -> suppressed.
     dag_eq, fb_eq = _solve_window_pair("AX" * 31 + "CC", "CC" + "AY" * 31, nodes)
     assert dag_eq.unambiguous_cnvs == ()
-    assert fb_eq.solve_status == "unresolved"
-    assert fb_eq.equal_copy_spans == ()
-    assert fb_eq.matched_1to1_ranks == ()
+    assert_backend_results_equal(dag_eq, fb_eq, check_score=True, label="bug2_eq")
+    assert all(sp[0] < 63 for sp in fb_eq.equal_copy_spans)
+    assert 63 not in fb_eq.matched_1to1_ranks and 64 not in fb_eq.matched_1to1_ranks
+    _, fb_eq_lim = _solve_window_pair(
+        "AX" * 31 + "CC", "CC" + "AY" * 31, nodes, max_edges=50
+    )
+    assert fb_eq_lim.solve_status == "unresolved"
+    assert fb_eq_lim.equal_copy_spans == ()
+    assert fb_eq_lim.matched_1to1_ranks == ()
 
     # Separable on ref ONLY (E after A & B on ref), but crosses A on query (q=[3,6) < uq_hi=67).
     # With A=20bp (ub_s1=1240 > B+E=800), A is not strictly dominated so both B and E must be suppressed.
@@ -279,7 +322,7 @@ def test_bug2_2d_crossing_also_filters_equal_inv_and_one_axis_separable() -> Non
         "AX" * 31 + "BBEE", "BBB" + "EEE" + "AY" * 31, nodes_a20
     )
     assert dag_q_cross.unambiguous_cnvs == ()
-    assert fb_q_cross.solve_status == "unresolved"
+    assert_backend_results_equal(dag_q_cross, fb_q_cross, check_score=True, label="bug2_qcross")
     assert fb_q_cross.unambiguous_cnvs == ()
 
     # Whereas with A=10bp (ub_s1=620 < B+E=800), B+E strictly dominates A in both DAG and fallback.
@@ -299,7 +342,7 @@ def test_bug2_2d_crossing_also_filters_equal_inv_and_one_axis_separable() -> Non
     )
     assert_backend_results_equal(dag_inv, fb_inv, check_score=True, label="inv_dominated_by_s1")
 
-    # inv_edge_limit 2D crossing where A+ vs A- (ub_s3=620) competes with C+C+ vs C-C- (S3=320):
+    # Inversion 2D crossing where A+ vs A- (S3=620) dominates C+C+ vs C-C- (S3=320):
     ref_inv2 = tuple(Step(c, "+") for c in ("AX" * 31 + "CC"))
     alt_inv2 = tuple(Step("C", "-") for _ in range(2)) + tuple(
         Step("A", "-") if c == "A" else Step(c, "+") for c in ("AY" * 31)
@@ -308,11 +351,15 @@ def test_bug2_2d_crossing_also_filters_equal_inv_and_one_axis_separable() -> Non
         "", "", nodes, ref_spec=ref_inv2, alt_spec=alt_inv2
     )
     assert dag_inv2.unambiguous_cnvs == ()
-    assert fb_inv2.solve_status == "unresolved"
-    assert "inv_edge_limit" in fb_inv2.fallback_stop_reasons
-    assert fb_inv2.unambiguous_cnvs == ()
-    assert fb_inv2.unknown_ref_rank_spans == ((1, 65),)
-    assert fb_inv2.unknown_query_rank_spans == ((0, 63),)
+    assert_backend_results_equal(dag_inv2, fb_inv2, check_score=True, label="bug2_inv2")
+    _, fb_inv2_lim = _solve_window_pair(
+        "", "", nodes, ref_spec=ref_inv2, alt_spec=alt_inv2, max_edges=50
+    )
+    assert fb_inv2_lim.solve_status == "unresolved"
+    assert any(r.startswith("edge_limit") for r in fb_inv2_lim.fallback_stop_reasons)
+    assert fb_inv2_lim.unambiguous_cnvs == ()
+    assert fb_inv2_lim.unknown_ref_rank_spans == ((1, 65),)
+    assert fb_inv2_lim.unknown_query_rank_spans == ((0, 64),)
 
 
 def test_bug2_preserves_independent_e_expansion_on_both_sides(tmp_path: Path) -> None:
@@ -325,11 +372,19 @@ def test_bug2_preserves_independent_e_expansion_on_both_sides(tmp_path: Path) ->
     dag_a, fb_a = _solve_window_pair(ref_after, alt_after, nodes)
     exp_after = (WindowCNVObservation(65, 67, (("E", "+"),), 80, 2, 3, True),)
     assert dag_a.unambiguous_cnvs == exp_after
-    assert fb_a.solve_status == "partial"
-    assert fb_a.unambiguous_cnvs == exp_after
-    assert fb_a.unambiguous_dels == ()
-    assert fb_a.unknown_ref_rank_spans == ((1, 65),)
-    assert fb_a.unknown_query_rank_spans == ((0, 64),)
+    assert_backend_results_equal(dag_a, fb_a, check_score=True, label="bug2_e_after")
+
+    nodes_m = {**nodes, "M": make_complex_seq(80, 107)}
+    _, fb_a_part = _solve_window_pair(
+        "AX" * 31 + "BBMEE", "BBB" + "AY" * 31 + "MEEE", nodes_m, max_edges=50
+    )
+    assert fb_a_part.solve_status == "partial"
+    assert fb_a_part.unambiguous_cnvs == (
+        WindowCNVObservation(66, 68, (("E", "+"),), 80, 2, 3, True),
+    )
+    assert fb_a_part.unambiguous_dels == ()
+    assert fb_a_part.unknown_ref_rank_spans == ((1, 65),)
+    assert fb_a_part.unknown_query_rank_spans == ((0, 65),)
 
     fb_evs_a = _run_pipeline_events(
         tmp_path, "bug2_e_after_fb", nodes, ref_after, {"Alt#1": alt_after}
@@ -352,11 +407,16 @@ def test_bug2_preserves_independent_e_expansion_on_both_sides(tmp_path: Path) ->
     dag_b, fb_b = _solve_window_pair(ref_before, alt_before, nodes)
     exp_before = (WindowCNVObservation(1, 3, (("E", "+"),), 80, 2, 3, True),)
     assert dag_b.unambiguous_cnvs == exp_before
-    assert fb_b.solve_status == "partial"
-    assert fb_b.unambiguous_cnvs == exp_before
-    assert fb_b.unambiguous_dels == ()
-    assert fb_b.unknown_ref_rank_spans == ((3, 67),)
-    assert fb_b.unknown_query_rank_spans == ((3, 67),)
+    assert_backend_results_equal(dag_b, fb_b, check_score=True, label="bug2_e_before")
+
+    _, fb_b_part = _solve_window_pair(
+        "EEM" + "AX" * 31 + "BB", "EEEMBBB" + "AY" * 31, nodes_m, max_edges=50
+    )
+    assert fb_b_part.solve_status == "partial"
+    assert fb_b_part.unambiguous_cnvs == exp_before
+    assert fb_b_part.unambiguous_dels == ()
+    assert fb_b_part.unknown_ref_rank_spans == ((4, 68),)
+    assert fb_b_part.unknown_query_rank_spans == ((4, 69),)
 
     fb_evs_b = _run_pipeline_events(
         tmp_path, "bug2_e_before_fb", nodes, ref_before, {"Alt#1": alt_before}

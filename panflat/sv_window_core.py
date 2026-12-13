@@ -98,10 +98,18 @@ class _SuffixBounds:
     suf_q_ex: list[int]
     suf_b_ex: list[int]
     suf_hom: list[int]
+    b_dead_by_q: tuple[tuple[int, list[int]], ...] = ()
+    q_dead_by_b: tuple[tuple[int, list[int]], ...] = ()
 
     def upper_bound(self, i: int, j: int) -> ScoreTuple:
         """Return component-wise admissible upper bound from `(i, j)` to `(m, n)`."""
         rbm, rqm, rb, rq = self.rem_b_m[i], self.rem_q_m[j], self.rem_b[i], self.rem_q[j]
+        for lq, s_bp in self.b_dead_by_q:
+            if j > lq:
+                rbm -= s_bp[i]
+        for lb, s_bp in self.q_dead_by_b:
+            if i > lb:
+                rqm -= s_bp[j]
         if j <= self.max_cnv_j[i]:
             u0 = min(rbm + rqm, 2 * rbm + self.suf_q_ex[i], 2 * rqm + self.suf_b_ex[j])
             u4 = rbm + rqm
@@ -410,11 +418,14 @@ def _collect_q_run_occs(
             continue
         k_run = (re - rs) // p
         if k_run > 64 and not b_mid_by_can[can_u]:
-            raw_pref = tuple(q_toks[rs : rs + p])  # type: ignore[arg-type]
-            raw_suff = tuple(q_toks[re - p : re])  # type: ignore[arg-type]
-            for k in range(2, k_run + 1):
-                q_by_can[can_u].append((rs, rs + k * p, k, raw_pref))
-                q_by_can[can_u].append((re - k * p, re, k, raw_suff))
+            for s in range(rs, min(rs + p, re - 2 * p + 1)):
+                raw_pref = tuple(q_toks[s : s + p])  # type: ignore[arg-type]
+                for k in range(2, (re - s) // p + 1):
+                    q_by_can[can_u].append((s, s + k * p, k, raw_pref))
+            for e in range(max(rs + 2 * p, re - p + 1), re + 1):
+                raw_suff = tuple(q_toks[e - p : e])  # type: ignore[arg-type]
+                for k in range(2, (e - rs) // p + 1):
+                    q_by_can[can_u].append((e - k * p, e, k, raw_suff))
             continue
         for s in range(rs, re - 2 * p + 1):
             raw_u = tuple(q_toks[s : s + p])  # type: ignore[arg-type]
@@ -423,9 +434,117 @@ def _collect_q_run_occs(
     return q_by_can
 
 
+def _build_q_run_enclosure(
+    q_occ: Sequence[tuple[int, int, int, tuple[tuple[str, str], ...]]],
+    q_runs_u: Sequence[tuple[int, int]],
+) -> list[tuple[int, int, int, tuple[tuple[str, str], ...], int, int]]:
+    """Annotate each `q_occ` entry with its enclosing `q_run` `(rs_q, re_q)` bounds."""
+    starts = [rs for rs, _ in q_runs_u]
+    out: list[tuple[int, int, int, tuple[tuple[str, str], ...], int, int]] = []
+    for j1, j2, k_alt, raw_q in q_occ:
+        pos = bisect.bisect_right(starts, j1) - 1
+        if pos >= 0 and q_runs_u[pos][0] <= j1 and j2 <= q_runs_u[pos][1]:
+            rs_q, re_q = q_runs_u[pos]
+        else:
+            rs_q, re_q = j1, j2
+        out.append((j1, j2, k_alt, raw_q, rs_q, re_q))
+    return out
+
+
+def _append_cnv_edges_for_unit(
+    can_u: tuple[tuple[str, str], ...],
+    b_toks: Sequence[tuple[str, str] | None],
+    ref_lens: Sequence[int],
+    b_occ_u: Sequence[tuple[int, int, int, tuple[tuple[str, str], ...]]],
+    q_occ_u: Sequence[tuple[int, int, int, tuple[tuple[str, str], ...]]],
+    q_runs_u: Sequence[tuple[int, int]],
+    span_bounds: tuple[int, int, int, int],
+    sb_off: int,
+    sq_off: int,
+    u_bp: int,
+    min_hom_bp: int,
+    cfg: ShadowSolverConfig,
+    max_edges: int,
+    cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]],
+    total_cnv: int,
+) -> tuple[int, str | None]:
+    """Append valid non-dominated `TANDEM_CNV` edges for one canonical unit `can_u`."""
+    m_sub, p = len(b_toks), len(can_u)
+    unit_nids = {nid for nid, _ in can_u}
+    pref_u, pref_non_bp = [0] * (m_sub + 1), [0] * (m_sub + 1)
+    for idx, tk in enumerate(b_toks):
+        in_u = tk is not None and tk[0] in unit_nids
+        pref_u[idx + 1] = pref_u[idx] + (1 if in_u else 0)
+        pref_non_bp[idx + 1] = pref_non_bp[idx] + (0 if in_u else ref_lens[idx])
+
+    fb, lb, fq, lq = span_bounds
+    q_enc = _build_q_run_enclosure(sorted(set(q_occ_u)), q_runs_u)
+    for i1, i2, k_ref, raw_b in sorted(set(b_occ_u)):
+        b_has_l, b_has_r = fb < sb_off + i1, lb >= sb_off + i2
+        b_u_l, b_non_l = pref_u[i1], pref_non_bp[i1]
+        b_u_r, b_non_r = pref_u[m_sub] - pref_u[i2], pref_non_bp[m_sub] - pref_non_bp[i2]
+        j1_cap = (b_u_l + 2 * p) if (b_u_l < p and b_non_l < min_hom_bp) else None
+        j2_cap = (b_u_r + 2 * p) if (b_u_r < p and b_non_r < min_hom_bp) else None
+        for j1, j2, k_alt, raw_q, rs_q, re_q in q_enc:
+            if k_ref == k_alt or max(k_ref, k_alt) < 2 or (min(k_ref, k_alt) == 1 and raw_b != raw_q):
+                continue
+            if (not b_has_l and fq < sq_off + j1) or (not b_has_r and lq >= sq_off + j2):
+                continue
+            if (j1_cap is not None and j1 - rs_q >= j1_cap) or (j2_cap is not None and re_q - j2 >= j2_cap):
+                continue
+            r_sh = 0 if raw_b == raw_q else _find_rotation_shift(raw_b, raw_q)
+            if r_sh < 0:
+                continue
+            tot_u_bp = (k_ref + k_alt) * u_bp
+            cnv_by_start[(i1, j1)].append(_TransitionEdge(
+                "TANDEM_CNV", i1, i2, j1, j2, (tot_u_bp, min(k_ref, k_alt) * u_bp, 0, 0, tot_u_bp, -1),
+                can_u, u_bp, k_ref, k_alt, r_sh, abs(k_alt - k_ref) * u_bp >= cfg.min_sv_len,
+            ))
+            total_cnv += 1
+            if total_cnv > max_edges:
+                return total_cnv, f"edge_limit(>{max_edges})"
+    return total_cnv, None
+
+
+def _flanks_may_hom_align_unit(
+    can_u: tuple[tuple[str, str], ...],
+    sub_r: Sequence[Step],
+    nodes: Mapping[str, str],
+    ref_lens: Sequence[int],
+    run_rs: int,
+    run_re: int,
+    min_hom_bp: int,
+    cfg: ShadowSolverConfig,
+) -> bool:
+    """Return True if non-unit reference flanks around `[run_rs, run_re)` could match `can_u`."""
+    flank_l = sum(ref_lens[k] for k in range(0, run_rs))
+    flank_r = sum(ref_lens[k] for k in range(run_re, len(sub_r)))
+    if flank_l < min_hom_bp and flank_r < min_hom_bp:
+        return False
+    if min_hom_bp < 6 or cfg.cluster_id <= 0.5:
+        return True
+    kp = _guaranteed_exact_seed_len(min_hom_bp, cfg.cluster_id)
+    if kp < 6:
+        return True
+    u_seq = "".join(_step_seq(Step(nid, orient), nodes).upper() for nid, orient in can_u)
+    if not u_seq:
+        return False
+    u_rep = u_seq * ((kp // len(u_seq)) + 2)
+    u_hashes = _rolling_kmer_hashes_u64(u_rep, kp)
+    if u_hashes.size == 0:
+        return False
+    for f_len, sl_r in ((flank_l, sub_r[:run_rs]), (flank_r, sub_r[run_re:])):
+        if f_len >= min_hom_bp:
+            f_seq = "".join(_step_seq(st, nodes).upper() for st in sl_r)
+            if len(f_seq) >= kp and np.isin(_rolling_kmer_hashes_u64(f_seq, kp), u_hashes).any():
+                return True
+    return False
+
+
 def _enumerate_tandem_cnv_edges(
     full_prob: WindowProblem, sub_r: Sequence[Step], sub_q: Sequence[Step],
     sb_off: int, sq_off: int, cfg: ShadowSolverConfig, max_edges: int,
+    ref_lens: Sequence[int] | None = None, min_hom_bp: int = 19,
 ) -> tuple[dict[tuple[int, int], list[_TransitionEdge]], int, str | None]:
     """Enumerate valid in-phase TANDEM_CNV transitions checking global maximality & unorphaning."""
     b_toks = [st.token if _is_full_step(st) else None for st in sub_r]
@@ -446,6 +565,10 @@ def _enumerate_tandem_cnv_edges(
     for idx, tk in enumerate(b_toks):
         if tk is not None:
             b_pos[tk].append(idx)
+    b_loci_by_can: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]] = collections.defaultdict(list)
+    for rs, re, p in b_runs:
+        if re - rs >= 2 * p:
+            b_loci_by_can[canonical_rotation(b_toks[rs : rs + p])].append((rs, re))  # type: ignore[arg-type]
     m_full = len(full_b_toks)
     for raw_u in sorted(q_raw_k2):
         p, can_u = len(raw_u), canonical_rotation(raw_u)  # type: ignore[arg-type]
@@ -454,18 +577,29 @@ def _enumerate_tandem_cnv_edges(
             if s + p <= len(b_toks) and tuple(b_toks[s : s + p]) == raw_u:
                 if not (g1 >= p and tuple(full_b_toks[g1 - p : g1]) == raw_u) and not (g2 + p <= m_full and tuple(full_b_toks[g2 : g2 + p]) == raw_u):
                     b_by_can[can_u].append((s, s + p, 1, raw_u))  # type: ignore[arg-type]
+                    b_loci_by_can[can_u].append((s, s + p))
 
+    eff_rl = ref_lens if ref_lens is not None else _cum_bp_for_steps(sub_r, full_prob.nodes)[0]
     b_first, b_last = _node_id_span_bounds(full_prob.ref_steps)
     q_first, q_last = _node_id_span_bounds(full_prob.branch_steps)
+    max_qk_by_can: dict[tuple[tuple[str, str], ...], int] = collections.defaultdict(int)
+    for rs, re, p in q_runs:
+        if re - rs >= 2 * p:
+            cu = canonical_rotation(q_toks[rs : rs + p])  # type: ignore[arg-type]
+            max_qk_by_can[cu] = max(max_qk_by_can[cu], (re - rs) // p)
     b_mid_by_can: dict[tuple[tuple[str, str], ...], bool] = {}
     span_by_can: dict[tuple[tuple[str, str], ...], tuple[int, int, int, int]] = {}
-    for can_u, occs in b_by_can.items():
+    for can_u in b_by_can:
         nids = {nid for nid, _ in can_u}
         fb, lb = min(b_first[nid] for nid in nids), max(b_last[nid] for nid in nids)
         fq = min((q_first[nid] for nid in nids if nid in q_first), default=len(full_prob.branch_steps))
         lq = max((q_last[nid] for nid in nids if nid in q_last), default=-1)
         span_by_can[can_u] = (fb, lb, fq, lq)
-        b_mid_by_can[can_u] = any(fb < sb_off + i1 and lb >= sb_off + i2 for i1, i2, _, _ in occs)
+        loci = b_loci_by_can[can_u]
+        has_mid = any(fb < sb_off + rs and lb >= sb_off + re for rs, re in loci)
+        if not has_mid and max_qk_by_can.get(can_u, 0) > 64 and len(loci) == 1:
+            has_mid = _flanks_may_hom_align_unit(can_u, sub_r, full_prob.nodes, eff_rl, loci[0][0], loci[0][1], min_hom_bp, cfg)
+        b_mid_by_can[can_u] = has_mid
 
     q_by_can = _collect_q_run_occs(q_toks, q_runs, b_mid_by_can)
     q_pos: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
@@ -484,31 +618,45 @@ def _enumerate_tandem_cnv_edges(
                 if j1 + p <= len(q_toks) and tuple(q_toks[j1 : j1 + p]) == raw_u:
                     q_by_can[can_u].append((j1, j1 + p, 1, raw_u))
 
+    q_runs_by_can: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]] = collections.defaultdict(list)
+    for rs, re, p in q_runs:
+        if re - rs >= 2 * p:
+            q_runs_by_can[canonical_rotation(q_toks[rs : rs + p])].append((rs, re))  # type: ignore[arg-type]
     cnv_by_start: dict[tuple[int, int], list[_TransitionEdge]] = collections.defaultdict(list)
     total_cnv = 0
     for can_u in sorted(set(b_by_can) & set(q_by_can)):
         u_bp = _unit_bp_len(can_u, full_prob.nodes)
-        fb, lb, fq, lq = span_by_can[can_u]
-        q_occ = sorted(set(q_by_can[can_u]))
-        for i1, i2, k_ref, raw_b in sorted(set(b_by_can[can_u])):
-            b_has_l, b_has_r = fb < sb_off + i1, lb >= sb_off + i2
-            for j1, j2, k_alt, raw_q in q_occ:
-                if k_ref == k_alt or max(k_ref, k_alt) < 2 or (min(k_ref, k_alt) == 1 and raw_b != raw_q):
-                    continue
-                if (not b_has_l and fq < sq_off + j1) or (not b_has_r and lq >= sq_off + j2):
-                    continue
-                r_sh = 0 if raw_b == raw_q else _find_rotation_shift(raw_b, raw_q)
-                if r_sh < 0:
-                    continue
-                tot_u_bp = (k_ref + k_alt) * u_bp
-                cnv_by_start[(i1, j1)].append(_TransitionEdge(
-                    "TANDEM_CNV", i1, i2, j1, j2, (tot_u_bp, min(k_ref, k_alt) * u_bp, 0, 0, tot_u_bp, -1),
-                    can_u, u_bp, k_ref, k_alt, r_sh, abs(k_alt - k_ref) * u_bp >= cfg.min_sv_len,
-                ))
-                total_cnv += 1
-                if total_cnv > max_edges:
-                    return cnv_by_start, total_cnv, f"edge_limit(>{max_edges})"
+        total_cnv, cnv_fb = _append_cnv_edges_for_unit(
+            can_u, b_toks, eff_rl, b_by_can[can_u], q_by_can[can_u], q_runs_by_can.get(can_u, ()),
+            span_by_can[can_u], sb_off, sq_off, u_bp, min_hom_bp, cfg, max_edges, cnv_by_start, total_cnv,
+        )
+        if cnv_fb is not None:
+            return cnv_by_start, total_cnv, cnv_fb
     return cnv_by_start, total_cnv, None
+
+
+def _build_dead_token_bounds(
+    steps: Sequence[Step], lens: Sequence[int], opp_last: dict[tuple[str, str], int],
+    opp_len: int, max_toks: int = 16,
+) -> tuple[tuple[int, list[int]], ...]:
+    """Build suffix bp tables for tokens absent from the suffix of the opposing sequence."""
+    bp_by_tok: dict[tuple[str, str], int] = collections.defaultdict(int)
+    for k, st in enumerate(steps):
+        if _is_full_step(st) and st.token in opp_last and opp_last[st.token] < opp_len - 1:
+            bp_by_tok[st.token] += lens[k]
+    if not bp_by_tok:
+        return ()
+    sel = sorted(bp_by_tok, key=lambda tk: (-bp_by_tok[tk], tk))[:max_toks]
+    s_len = len(steps)
+    arrs: dict[tuple[str, str], list[int]] = {tk: [0] * (s_len + 1) for tk in sel}
+    sel_set = set(sel)
+    for k in range(s_len - 1, -1, -1):
+        st = steps[k]
+        for tk in sel:
+            arrs[tk][k] = arrs[tk][k + 1]
+        if _is_full_step(st) and st.token in sel_set:
+            arrs[st.token][k] += lens[k]
+    return tuple((opp_last[tk], arrs[tk]) for tk in sel)
 
 
 def _build_suffix_bounds(
@@ -519,6 +667,8 @@ def _build_suffix_bounds(
     m, n = len(sub_r), len(sub_q)
     b_toks = {s.token for s in sub_r if _is_full_step(s)}
     q_toks = {s.token for s in sub_q if _is_full_step(s)}
+    b_last_tok = {sb.token: i for i, sb in enumerate(sub_r) if _is_full_step(sb)}
+    q_last_tok = {sq.token: j for j, sq in enumerate(sub_q) if _is_full_step(sq)}
     q_last_nid = {sq.node_id: j for j, sq in enumerate(sub_q) if _is_full_step(sq)}
     rem_b, rem_b_m, max_inv_j = [0] * (m + 1), [0] * (m + 1), [-1] * (m + 1)
     for i in range(m - 1, -1, -1):
@@ -531,6 +681,8 @@ def _build_suffix_bounds(
         sq = sub_q[j]
         rem_q[j] = rem_q[j + 1] + q_lens[j]
         rem_q_m[j] = rem_q_m[j + 1] + (q_lens[j] if (_is_full_step(sq) and sq.token in b_toks) else 0)
+    b_dead = _build_dead_token_bounds(sub_r, ref_lens, q_last_tok, n)
+    q_dead = _build_dead_token_bounds(sub_q, q_lens, b_last_tok, m)
     max_cnv_j, max_hom_j = [-1] * (m + 1), [-1] * (m + 1)
     q_ex, b_ex, hom_cov = [0] * (m + 1), [0] * (n + 1), [0] * (m + 1)
     for (i1, j1), elist in cnv_by_start.items():
@@ -551,7 +703,7 @@ def _build_suffix_bounds(
         suf_q_ex[i], suf_hom[i] = suf_q_ex[i + 1] + q_ex[i], suf_hom[i + 1] + hom_cov[i]
     for j in range(n - 1, -1, -1):
         suf_b_ex[j] = suf_b_ex[j + 1] + b_ex[j]
-    return _SuffixBounds(rem_b_m, rem_q_m, rem_b, rem_q, max_cnv_j, max_inv_j, max_hom_j, suf_q_ex, suf_b_ex, suf_hom)
+    return _SuffixBounds(rem_b_m, rem_q_m, rem_b, rem_q, max_cnv_j, max_inv_j, max_hom_j, suf_q_ex, suf_b_ex, suf_hom, b_dead, q_dead)
 
 
 def _iter_s123_transitions(
@@ -758,6 +910,83 @@ def _find_disjoint_kmer_rects(
     return rects
 
 
+def _expand_homolog_via_reach3(
+    rects: set[tuple[int, int, int, int]], m: int, n: int,
+    ref_cum: Sequence[int], q_cum: Sequence[int], b_bits: Sequence[int], q_bits: Sequence[int],
+    min_hom_bp: int, reach3: tuple[tuple[int, int, int], dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]],
+    max_pair_checks: int,
+) -> tuple[set[tuple[int, int, int, int]], int, str | None]:
+    """Expand `rects` pruned by exact 1-mode `(S1, S2, S3)` reachability."""
+    best3, fwd3, bwd3 = reach3
+    n_cols = n + 1
+    by_b3: dict[tuple[int, int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+    for cell, b3 in bwd3.items():
+        by_b3[b3].append(divmod(cell, n_cols))
+    est_join = sum(
+        len(by_b3.get((best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2]), ()))
+        for f3 in fwd3.values()
+    )
+    cands: set[tuple[int, int, int, int]] = set()
+    if est_join <= max(len(rects) * 4, 256):
+        rects_by_bl: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
+        for bl, bh, ql, qh in rects:
+            rects_by_bl[bl].append((bh, ql, qh))
+        for cell, f3 in fwd3.items():
+            i1, j1 = divmod(cell, n_cols)
+            req = (best3[0] - f3[0], best3[1] - f3[1], best3[2] - f3[2])
+            for i2, j2 in by_b3.get(req, ()):
+                if i2 <= i1 or j2 <= j1 or ref_cum[i2] - ref_cum[i1] < min_hom_bp or q_cum[j2] - q_cum[j1] < min_hom_bp:
+                    continue
+                b_nm = _span_bitmask(b_bits, i1, i2)
+                if (b_nm & _span_bitmask(q_bits, j1, j2)) != 0:
+                    continue
+                if any(bh <= i2 and j1 <= ql and qh <= j2 for bl in range(i1, i2) for bh, ql, qh in rects_by_bl.get(bl, ())):
+                    cands.add((i1, i2, j1, j2))
+                    if len(cands) > max_pair_checks:
+                        return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+        return cands, len(cands), None
+
+    fwd_js: list[list[int]] = [[] for _ in range(m + 1)]
+    for cell in fwd3:
+        fi, fj = divmod(cell, n_cols)
+        fwd_js[fi].append(fj)
+    for lst in fwd_js:
+        lst.sort()
+    bwd_js: list[list[int]] = [[] for _ in range(m + 1)]
+    for cell in bwd3:
+        bi, bj = divmod(cell, n_cols)
+        bwd_js[bi].append(bj)
+    for lst in bwd_js:
+        lst.sort()
+    for bl, bh, ql, qh in sorted(rects):
+        for i1 in range(bl + 1):
+            j1s = [j1 for j1 in fwd_js[i1] if j1 <= ql]
+            if not j1s:
+                continue
+            for i2 in range(bh, m + 1):
+                if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
+                    continue
+                b_nm = _span_bitmask(b_bits, i1, i2)
+                j2s = [j2 for j2 in bwd_js[i2] if j2 >= qh]
+                if not j2s:
+                    continue
+                for j1 in j1s:
+                    if (b_nm & q_bits[j1]) != 0:
+                        continue
+                    f3 = fwd3[i1 * n_cols + j1]
+                    for j2 in j2s:
+                        if q_cum[j2] - q_cum[j1] < min_hom_bp:
+                            continue
+                        b3 = bwd3[i2 * n_cols + j2]
+                        if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
+                            continue
+                        if (_span_bitmask(q_bits, j1, j2) & b_nm) == 0:
+                            cands.add((i1, i2, j1, j2))
+    if len(cands) > max_pair_checks:
+        return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
+    return cands, len(cands), None
+
+
 def _expand_homolog_candidates(
     rects: set[tuple[int, int, int, int]] | None, m: int, n: int,
     ref_cum: Sequence[int], q_cum: Sequence[int], b_bits: Sequence[int], q_bits: Sequence[int],
@@ -789,47 +1018,7 @@ def _expand_homolog_candidates(
         return cands, pair_checks, None
 
     if reach3 is not None:
-        best3, fwd3, bwd3 = reach3
-        n_cols = n + 1
-        fwd_js: list[list[int]] = [[] for _ in range(m + 1)]
-        for cell in fwd3:
-            fi, fj = divmod(cell, n_cols)
-            fwd_js[fi].append(fj)
-        for lst in fwd_js:
-            lst.sort()
-        bwd_js: list[list[int]] = [[] for _ in range(m + 1)]
-        for cell in bwd3:
-            bi, bj = divmod(cell, n_cols)
-            bwd_js[bi].append(bj)
-        for lst in bwd_js:
-            lst.sort()
-        for bl, bh, ql, qh in sorted(rects):
-            for i1 in range(bl + 1):
-                j1s = [j1 for j1 in fwd_js[i1] if j1 <= ql]
-                if not j1s:
-                    continue
-                for i2 in range(bh, m + 1):
-                    if ref_cum[i2] - ref_cum[i1] < min_hom_bp:
-                        continue
-                    b_nm = _span_bitmask(b_bits, i1, i2)
-                    j2s = [j2 for j2 in bwd_js[i2] if j2 >= qh]
-                    if not j2s:
-                        continue
-                    for j1 in j1s:
-                        if (b_nm & q_bits[j1]) != 0:
-                            continue
-                        f3 = fwd3[i1 * n_cols + j1]
-                        for j2 in j2s:
-                            if q_cum[j2] - q_cum[j1] < min_hom_bp:
-                                continue
-                            b3 = bwd3[i2 * n_cols + j2]
-                            if (f3[0] + b3[0], f3[1] + b3[1], f3[2] + b3[2]) != best3:
-                                continue
-                            if (_span_bitmask(q_bits, j1, j2) & b_nm) == 0:
-                                cands.add((i1, i2, j1, j2))
-        if len(cands) > max_pair_checks:
-            return cands, len(cands), f"homolog_pair_limit({len(cands)}>{max_pair_checks})"
-        return cands, len(cands), None
+        return _expand_homolog_via_reach3(rects, m, n, ref_cum, q_cum, b_bits, q_bits, min_hom_bp, reach3, max_pair_checks)
 
     for bl, bh, ql, qh in sorted(rects):
         for i1 in range(bl + 1):
@@ -1540,7 +1729,9 @@ def _solve_optgraph_subproblem(
     if empty_meta is not None:
         return empty_meta
 
-    cnv_by_start, n_cnv, cnv_fb = _enumerate_tandem_cnv_edges(full_prob, sub_prob.ref_steps, sub_prob.branch_steps, sb_off, sq_off, cfg, max_edges)
+    cnv_by_start, n_cnv, cnv_fb = _enumerate_tandem_cnv_edges(
+        full_prob, sub_prob.ref_steps, sub_prob.branch_steps, sb_off, sq_off, cfg, max_edges, ref_lens, min_hom_bp,
+    )
     if cnv_fb is not None:
         return _SubMeta(_fail_closed(sub_prob, ref_cum, cnv_fb, n_edges=n_cnv, t_start=t_start), (), False, False, (), ())
     hom_edges, hom_ms, hom_fb = _compute_homolog_blocks_exact(

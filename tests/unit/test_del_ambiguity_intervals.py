@@ -49,6 +49,14 @@ def test_del_ambiguity_is_scoped_to_non_preserved_bases(tmp_path):
         assert dels[(80, 240)].genotypes["Overlap#1"] == "1"
 
 
+def _node_len_for_budget_trigger(nid: str) -> int:
+    if nid in ("Pr", "Pq"):
+        return 45_000
+    if nid == "U_lg":
+        return 60_000
+    return 80
+
+
 def _build_budget_trigger_scenario(trigger: str):
     if trigger == "phase_index_limit":
         p_block = [f"P{i}" for i in range(513)]
@@ -56,96 +64,33 @@ def _build_budget_trigger_scenario(trigger: str):
         carrier_win = ["C", "C", "C"] + p_block * 3
         unk_win = p_block * 2 + ["P0", "C", "C"]
         exp_target_unit = (("C", "+"),)
-        exp_ref_k = "2"
-        exp_car_k = "3"
-        exp_stop = "phase_index_limit"
-        exp_partial = False
-    elif trigger == "unit_pair_limit":
-        ref_win = (
-            ["D"]
-            + [x for i in range(32) for x in ("A", "A", f"rs{i}")]
-            + ["C", "C"]
-            + [x for i in range(32, 65) for x in ("A", "A", f"rs{i}")]
-        )
-        carrier_win = (
-            [x for i in range(32) for x in ("A", "A", f"rs{i}")]
-            + ["C", "C", "C"]
-            + [x for i in range(32, 65) for x in ("A", "A", f"rs{i}")]
-        )
-        unk_win = ["C", "C"] + [
-            x for i in range(65) for x in ("A", "A", "A", f"as{i}")
-        ]
-        exp_target_unit = (("C", "+"),)
-        exp_ref_k = "2"
-        exp_car_k = "3"
-        exp_stop = "unit_pair_limit"
-        exp_partial = False
-    elif trigger == "macro_edge_limit":
+        exp_ref_k, exp_car_k, exp_stop, exp_partial = "2", "3", "phase_index_limit", False
+    elif trigger in ("edge_limit_unresolved", "edge_limit_partial"):
+        with_bridge = trigger == "edge_limit_partial"
         ref_win = ["D"]
         carrier_win = []
-        unk_win = []
-        for cyc in range(5):
-            if cyc == 2:
+        unk_win = ["C", "C"]
+        for i in range(120):
+            if i == 60:
                 ref_win.extend(["C", "C"])
                 carrier_win.extend(["C", "C", "C"])
-            for c in range(5):
-                ref_win.extend([f"U{c}", f"U{c}", f"rs_{cyc}_{c}"])
-                carrier_win.extend([f"U{c}", f"U{c}", f"rs_{cyc}_{c}"])
-                alt_c = 4 - c
-                unk_win.extend([f"U{alt_c}", f"U{alt_c}", f"as_{cyc}_{c}"])
-        unk_win.extend(["C", "C"])
+            ref_win.extend(["U", "U", f"rs{i}"])
+            carrier_win.extend(["U", "U", f"rs{i}"])
+            unk_win.extend(["U", "U", "U", f"as{i}"])
+        if with_bridge:
+            ref_win.append("Bridge")
+            carrier_win.append("Bridge")
+            unk_win.append("Bridge")
         exp_target_unit = (("C", "+"),)
-        exp_ref_k = "2"
-        exp_car_k = "3"
-        exp_stop = "macro_edge_limit"
-        exp_partial = False
-    elif trigger == "macro_path_limit":
-        ref_win = ["D"] + [
-            x for i in range(8) for x in (f"F{i}", f"F{i}", f"G{i}", f"G{i}", f"rs{i}")
-        ]
-        carrier_win = [
-            "F0",
-            "F0",
-            "G0",
-            "G0",
-            "rs0",
-            "F1",
-            "F1",
-            "F1",
-            "G1",
-            "G1",
-            "rs1",
-        ] + [
-            x for i in range(2, 8) for x in (f"F{i}", f"F{i}", f"G{i}", f"G{i}", f"rs{i}")
-        ]
-        unk_win = [
-            x
-            for i in range(8)
-            for x in (f"G{i}", f"G{i}", f"G{i}", f"F{i}", f"F{i}", f"F{i}", f"as{i}")
-        ]
-        exp_target_unit = (("F1", "+"),)
-        exp_ref_k = "2"
-        exp_car_k = "3"
-        exp_stop = "macro_path_limit"
-        exp_partial = True
-    elif trigger == "step_edge_limit":
-        ref_win = ["D"]
-        carrier_win = []
-        unk_win = []
-        for i in range(18):
-            if i == 9:
-                ref_win.extend(["B", f"Zr{i}", "C", "C", f"K{i}", f"K{i}"])
-                carrier_win.extend(["B", f"Zr{i}", "C", "C", "C", f"K{i}", f"K{i}"])
-                unk_win.extend([f"Zq{i}", "C", "C", f"K{i}", f"K{i}", f"K{i}", "B", f"Zq{i}b"])
-            else:
-                ref_win.extend(["B", f"Zr{i}", f"K{i}", f"K{i}"])
-                carrier_win.extend(["B", f"Zr{i}", f"K{i}", f"K{i}"])
-                unk_win.extend(["B", f"Zq{i}", f"K{i}", f"K{i}", f"K{i}"])
+        exp_ref_k, exp_car_k, exp_stop, exp_partial = "2", "3", "edge_limit", with_bridge
+    elif trigger in ("homolog_index_mem_limit_unresolved", "homolog_index_mem_limit_partial"):
+        with_bridge = trigger == "homolog_index_mem_limit_partial"
+        tail = ["Bridge"] if with_bridge else []
+        ref_win = ["D", "C", "C", "U_lg", "Pr", *tail]
+        carrier_win = ["C", "C", "C", "U_lg", "Pr", *tail]
+        unk_win = ["U_lg", "Pq", "C", "C", *tail]
         exp_target_unit = (("C", "+"),)
-        exp_ref_k = "2"
-        exp_car_k = "3"
-        exp_stop = "step_edge_limit"
-        exp_partial = True
+        exp_ref_k, exp_car_k, exp_stop, exp_partial = "2", "3", "homolog_index_mem_limit", with_bridge
     else:
         raise ValueError(f"Unknown trigger: {trigger}")
 
@@ -174,10 +119,10 @@ def _build_budget_trigger_scenario(trigger: str):
     "trigger",
     [
         "phase_index_limit",
-        "unit_pair_limit",
-        "macro_edge_limit",
-        "macro_path_limit",
-        "step_edge_limit",
+        "edge_limit_unresolved",
+        "edge_limit_partial",
+        "homolog_index_mem_limit_unresolved",
+        "homolog_index_mem_limit_partial",
     ],
 )
 def test_unknown_overlap_is_not_reference(tmp_path: Path, trigger: str) -> None:
@@ -198,7 +143,7 @@ def test_unknown_overlap_is_not_reference(tmp_path: Path, trigger: str) -> None:
 
     b = SyntheticInputBuilder(tmp_path / trigger)
     for idx, nid in enumerate(all_nodes):
-        b.add_node(nid, make_complex_seq(80, 6100 + idx))
+        b.add_node(nid, make_complex_seq(_node_len_for_budget_trigger(nid), 6100 + idx))
     b.set_ref_path("Ref#1#Chr01", [f"{n}+" for n in ref_full])
     b.add_path("Carrier#1#Chr01", [f"{n}+" for n in carrier_full])
     b.add_path("RefLike#1#Chr01", [f"{n}+" for n in reflike_full])
@@ -230,7 +175,7 @@ def test_unknown_overlap_is_not_reference(tmp_path: Path, trigger: str) -> None:
     )
     assert sw_direct.fallback_reason == "test_trigger"
     assert sw_direct.solve_status == ("partial" if exp_partial else "unresolved")
-    assert exp_stop in sw_direct.fallback_stop_reasons
+    assert any(r.startswith(exp_stop) for r in sw_direct.fallback_stop_reasons)
     assert sw_direct.unknown_ref_rank_spans
     assert sw_direct.unknown_query_rank_spans
     assert sw_direct.unknown_ref_bp_ivs
@@ -302,7 +247,7 @@ def test_multicontig_haplotype_unknown_and_conflict(tmp_path: Path) -> None:
         exp_car_k,
         _,
         _,
-    ) = _build_budget_trigger_scenario("unit_pair_limit")
+    ) = _build_budget_trigger_scenario("edge_limit_unresolved")
 
     b = SyntheticInputBuilder(tmp_path / "multicontig")
     for idx, nid in enumerate(all_nodes):
@@ -378,7 +323,7 @@ def test_unknown_propagation_multicore_determinism(tmp_path: Path) -> None:
         _,
         _,
         _,
-    ) = _build_budget_trigger_scenario("macro_path_limit")
+    ) = _build_budget_trigger_scenario("edge_limit_partial")
 
     b = SyntheticInputBuilder(tmp_path / "multicore_det")
     for idx, nid in enumerate(all_nodes):

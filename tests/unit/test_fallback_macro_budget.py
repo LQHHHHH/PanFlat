@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from panflat.gfa_io import load_and_validate_inputs
-from panflat.linearizer import _solve_window_fallback_core, _solve_window_fallback_on_slices
+from panflat.linearizer import _solve_window_fallback_on_slices
 from panflat.local_sv_solver import ShadowSolverConfig, WindowProblem, solve_window_dag
 from panflat.models import BuildConfig, Step
 from tests.e2e.helpers import SyntheticInputBuilder, make_complex_seq
@@ -17,7 +17,7 @@ def _array_blocks(unit: str, loci: int, copies: int) -> list[str]:
     ]
 
 
-def _solve(tmp_path: Path, ref: list[str], alt: list[str]):
+def _solve(tmp_path: Path, ref: list[str], alt: list[str], **fallback_kwargs):
     builder = SyntheticInputBuilder(tmp_path)
     seq_by_node = {}
     for seed, node in enumerate(sorted(set(ref + alt + ["L", "R"]))):
@@ -47,19 +47,37 @@ def _solve(tmp_path: Path, ref: list[str], alt: list[str]):
         fb_reason="test_macro_budget",
         graph=graph,
         config=config,
+        **fallback_kwargs,
     )
 
 
 def test_unsolved_macro_block_keeps_independent_cnv(tmp_path: Path) -> None:
-    ref = ["D"] + _array_blocks("A", 20, 3) + ["E", "E"]
-    alt = _array_blocks("A", 20, 2) + ["E", "E", "E"]
+    ref_120 = ["D"] + _array_blocks("A", 120, 3) + ["E", "E"]
+    alt_120 = _array_blocks("A", 120, 2) + ["E", "E", "E"]
+    result = _solve(tmp_path / "nat120", ref_120, alt_120)
 
-    result = _solve(tmp_path, ref, alt)
-
+    assert result.solve_status == "partial"
+    assert any(r.startswith("edge_limit") for r in result.fallback_stop_reasons)
+    assert result.del_consensus_suspended is True
     assert result.has_del_ambiguity
     assert result.unambiguous_dels == ()
     assert {obs.unit_tokens for obs in result.unambiguous_cnvs} == {(("E", "+"),)}
-    assert result.ambiguous_cnv_loci
+    assert result.unknown_ref_rank_spans == ((1, 481),)
+
+    ref_20 = ["D"] + _array_blocks("A", 20, 3) + ["E", "E"]
+    alt_20 = _array_blocks("A", 20, 2) + ["E", "E", "E"]
+    res_20_full = _solve(tmp_path / "nat20", ref_20, alt_20)
+    assert res_20_full.solve_status == "complete"
+    assert res_20_full.unambiguous_dels == ((80, 160),)
+
+    res_20_lim = _solve(tmp_path / "lim20", ref_20, alt_20, max_edges=200)
+    assert res_20_lim.solve_status == "partial"
+    assert any(r.startswith("edge_limit") for r in res_20_lim.fallback_stop_reasons)
+    assert res_20_lim.del_consensus_suspended is True
+    assert res_20_lim.has_del_ambiguity
+    assert res_20_lim.unambiguous_dels == ()
+    assert {obs.unit_tokens for obs in res_20_lim.unambiguous_cnvs} == {(("E", "+"),)}
+    assert res_20_lim.unknown_ref_rank_spans == ((1, 81),)
 
 
 @pytest.mark.parametrize("transposed", [False, True])
@@ -173,7 +191,7 @@ def test_macro_path_limit_unsplit_block_partial_support(
         out_prefix=str(inputs.out_prefix),
     )
     graph = load_and_validate_inputs(config)
-    fb_res, _ = _solve_window_fallback_core(
+    fb_res = _solve_window_fallback_on_slices(
         r_slice=graph.ref_fragment.steps[1:-1],
         b_slice=graph.alt_fragments[0].steps[1:-1],
         anc_l_w=0,
@@ -184,7 +202,7 @@ def test_macro_path_limit_unsplit_block_partial_support(
         fb_reason="test_unsplit_path_limit",
         graph=graph,
         config=config,
-        _allow_mandatory_split=False,
+        allow_mandatory_split=False,
     )
     assert fb_res.has_del_ambiguity
     assert [

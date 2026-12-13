@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 import panflat.linearizer as lin
+import panflat.sv_window_core as sv_core
 from panflat.gfa_io import load_and_validate_inputs, spell_steps
 from panflat.local_sv_solver import (
     ShadowSolverConfig,
@@ -659,10 +660,8 @@ def test_cross_boundary_refusal_and_cross_segment_rescue() -> None:
     nodes = _contract_nodes("C")
     ref_z = make_steps("ZAADAAEAA" + "Z" * 58)
     alt_z = make_steps("ZAAAAAAXA" + "Z" * 58)
-    b_toks_z = [(s.node_id, s.orient) for s in ref_z]
-    q_toks_z = [(s.node_id, s.orient) for s in alt_z]
-    segs_z = lin._find_mandatory_disjoint_segments(
-        ref_z, alt_z, b_toks_z, q_toks_z, [len(nodes[s.node_id]) for s in ref_z]
+    segs_z = sv_core._find_mandatory_segments(
+        ref_z, alt_z, [len(nodes[s.node_id]) for s in ref_z]
     )
     assert segs_z == []
     prob_z = WindowProblem(ref_z, alt_z, nodes, ref_rank_offset=1, ref_bp_offset=80)
@@ -710,11 +709,9 @@ def test_cross_boundary_refusal_and_cross_segment_rescue() -> None:
     for with_h in (True, False):
         ref_m = (Step("D", "+"),) + tuple(Step(nid, "+") for nid in seg_names)
         alt_m = tuple(Step(nid, "+") for nid in seg_names) + ((Step("H", "+"),) if with_h else ())
-        segs_m = lin._find_mandatory_disjoint_segments(
+        segs_m = sv_core._find_mandatory_segments(
             ref_m,
             alt_m,
-            [(s.node_id, s.orient) for s in ref_m],
-            [(s.node_id, s.orient) for s in alt_m],
             [len(seg_nodes[s.node_id]) for s in ref_m],
         )
         assert segs_m == [(1, 67, 0, 66)]
