@@ -7543,14 +7543,15 @@ def _solve_window_fallback_core(
 
         return (ub_s1, ub_s2, ub_s3) < opt_sc_target[:3]
 
+    had_complete_t_paths_p2 = complete_macro and bool(complete_t_paths)
     opt_sc_chk_p2 = (
         _score_compressed_path(complete_t_paths[0])
-        if complete_macro and complete_t_paths
+        if had_complete_t_paths_p2
         else None
     )
 
     rotated_equal_cap: dict[tuple[str, str], tuple[int, int, int, int, int]] = {}
-    if complete_macro and deferred_step_tokens:
+    if had_complete_t_paths_p2 and deferred_step_tokens:
         for can_u_rc, b_grps_rc in b_groups_by_can.items():
             q_grps_rc = q_groups_by_can.get(can_u_rc, ())
             if len(b_grps_rc) != 1 or len(q_grps_rc) != 1:
@@ -7597,6 +7598,54 @@ def _solve_window_fallback_core(
                         box_bp_cap_rc,
                     )
 
+        b_req_by_tok_d: dict[tuple[str, str], int] = {}
+        for tk_b_d in b_toks:
+            if tk_b_d is not None:
+                b_req_by_tok_d[tk_b_d] = b_req_by_tok_d.get(tk_b_d, 0) + 1
+        q_nids_all_d = _slice_nids_str(b_slice)
+
+        def _q_surplus_boundary_blocked(
+            ch_d: tuple[_TransitionEdge, ...],
+            tk_d: tuple[str, str],
+            b_ps_d: list[int],
+            q_ps_d: list[int],
+        ) -> bool:
+            if any(e_c.kind not in ("STEP_MATCH", "DEL", "INS") for e_c in ch_d):
+                return False
+            used_b_map: dict[tuple[str, str], int] = {}
+            used_b_step = [False] * m_w
+            used_q_step = [False] * n_w
+            for e_c in ch_d:
+                if e_c.kind == "STEP_MATCH":
+                    for ii in range(e_c.i1, e_c.i2):
+                        used_b_step[ii] = True
+                        tk_ii = b_toks[ii]
+                        if tk_ii is not None:
+                            used_b_map[tk_ii] = used_b_map.get(tk_ii, 0) + 1
+                    for jj in range(e_c.j1, e_c.j2):
+                        used_q_step[jj] = True
+            if any(
+                b_toks[ii] is None or b_toks[ii][0] in q_nids_all_d  # type: ignore[index]
+                for ii in range(m_w)
+                if not used_b_step[ii]
+            ):
+                return False
+
+            def _locked_flank(lo_f: int, hi_f: int) -> bool:
+                return lo_f < hi_f and all(
+                    (tk_f := b_toks[ii]) is not None
+                    and tk_f != tk_d
+                    and used_b_map.get(tk_f, 0) == b_req_by_tok_d.get(tk_f, -1)
+                    for ii in range(lo_f, hi_f)
+                )
+
+            return all(
+                used_q_step[jj]
+                or (jj == 0 and _locked_flank(0, b_ps_d[0]))
+                or (jj == n_w - 1 and _locked_flank(b_ps_d[-1] + 1, m_w))
+                for jj in q_ps_d
+            )
+
         for tk_d, b_ps_d, q_ps_d in deferred_step_tokens:
             req_b = len(b_ps_d)
             req_q = len(q_ps_d)
@@ -7618,9 +7667,17 @@ def _solve_window_fallback_core(
                             used_b_d += e_d.k_ref * cnt_u_d
                             used_q_d += e_d.k_alt * cnt_u_d
                             ret_d += min(e_d.k_ref, e_d.k_alt) * cnt_u_d
-                if not ((used_b_d == req_b or used_q_d == req_q) and ret_d == req_ret):
-                    saturated_all = False
-                    break
+                if used_b_d == req_b and used_q_d == req_q and ret_d == req_ret:
+                    continue
+                if (
+                    used_b_d == req_b
+                    and ret_d == req_ret
+                    and used_q_d < req_q
+                    and _q_surplus_boundary_blocked(ch_d, tk_d, b_ps_d, q_ps_d)
+                ):
+                    continue
+                saturated_all = False
+                break
             if not saturated_all:
                 rc_info = rotated_equal_cap.get(tk_d)
                 if rc_info is not None:
@@ -7671,7 +7728,7 @@ def _solve_window_fallback_core(
                         if e_d.kind == "TANDEM_CNV" and max(e_d.i1, ub_lo) < min(e_d.i2, ub_hi):
                             extra_ambig_cnvs.add((r_lo_w + e_d.i1, r_lo_w + e_d.i2, e_d.unit_tokens))
 
-    if complete_macro and deferred_inv_tokens:
+    if had_complete_t_paths_p2 and deferred_inv_tokens:
         for nid_inv, all_b_inv, all_q_inv in deferred_inv_tokens:
             tot_b_inv = sum(b_lens_p2[ii] for ii in all_b_inv)
             tot_q_inv = sum(qc_p2[jj + 1] - qc_p2[jj] for jj in all_q_inv)
@@ -7792,6 +7849,112 @@ def _solve_window_fallback_core(
         union_ins_r.update(ir_s)
         union_unm_nids.update(un_s)
         all_cnv_keys_fb.update(c_m.keys())
+
+    # 2D ref+query crossing propagation against unknown boxes (generation_unknown + gap_unknown_boxes):
+    # an observable (r_lo, r_hi, q_lo, q_hi) is separable from unknown box (ub_lo, ub_hi, uq_lo, uq_hi)
+    # ONLY if (r_hi <= ub_lo and q_hi <= uq_lo) or (r_lo >= ub_hi and q_lo >= uq_hi).
+    cur_unk_2d = list(dict.fromkeys([*generation_unknown, *gap_unknown_boxes]))
+    if cur_unk_2d:
+        uniq_edges_2d: list[tuple[int, int, int, int, bool, CNVLocusKey | None]] = []
+        seen_edges_2d: set[tuple[int, int, int, int, bool, CNVLocusKey | None]] = set()
+        for ch_e in chains_to_eval_inc:
+            for e_k in ch_e:
+                if isinstance(e_k, _TransitionEdge):
+                    if e_k.kind in ("DEL", "INS"):
+                        continue
+                    ent_2d: tuple[int, int, int, int, bool, CNVLocusKey | None] = (
+                        e_k.i1,
+                        e_k.i2,
+                        e_k.j1,
+                        e_k.j2,
+                        e_k.kind == "STEP_MATCH",
+                        (r_lo_w + e_k.i1, r_lo_w + e_k.i2, e_k.unit_tokens)
+                        if e_k.kind == "TANDEM_CNV"
+                        else None,
+                    )
+                else:
+                    i1_k, i2_k, j1_k, j2_k, ek_k, can_k = e_k[:6]
+                    ent_2d = (
+                        i1_k,
+                        i2_k,
+                        j1_k,
+                        j2_k,
+                        ek_k in ("EQUAL", "STEP"),
+                        (r_lo_w + i1_k, r_lo_w + i2_k, can_k)
+                        if ek_k in ("SV_CNV", "SUB_CNV")
+                        else None,
+                    )
+                if ent_2d not in seen_edges_2d:
+                    seen_edges_2d.add(ent_2d)
+                    uniq_edges_2d.append(ent_2d)
+
+        while True:
+            unk_r_cuts = {0, m_w}
+            unk_q_cuts = {0, n_w}
+            for ub0, ub1, uq0, uq1 in cur_unk_2d:
+                unk_r_cuts.add(ub0)
+                unk_r_cuts.add(ub1)
+                unk_q_cuts.add(uq0)
+                unk_q_cuts.add(uq1)
+            sweep_boxes: list[tuple[tuple[int, int, int, int], bool, CNVLocusKey | None]] = [
+                (ubx, True, None) for ubx in cur_unk_2d
+            ]
+            for i1_k, i2_k, j1_k, j2_k, is_step_k, cnv_k in uniq_edges_2d:
+                if is_step_k and i2_k - i1_k > 1:
+                    d_k = i1_k - j1_k
+                    cuts_k = sorted(unk_r_cuts | {qc_u + d_k for qc_u in unk_q_cuts})
+                    pos_k = bisect.bisect_right(cuts_k, i1_k)
+                    cur_k = i1_k
+                    while pos_k < len(cuts_k) and cuts_k[pos_k] < i2_k:
+                        nxt_k = cuts_k[pos_k]
+                        if nxt_k > cur_k:
+                            sweep_boxes.append(((cur_k, nxt_k, cur_k - d_k, nxt_k - d_k), False, None))
+                            cur_k = nxt_k
+                        pos_k += 1
+                    if cur_k < i2_k:
+                        sweep_boxes.append(((cur_k, i2_k, cur_k - d_k, i2_k - d_k), False, None))
+                else:
+                    sweep_boxes.append(((i1_k, i2_k, j1_k, j2_k), False, cnv_k))
+
+            sweep_boxes.sort(key=lambda item: item[0])
+            suffix_q_2d = [n_w] * (len(sweep_boxes) + 1)
+            for idx_s in range(len(sweep_boxes) - 1, -1, -1):
+                suffix_q_2d[idx_s] = min(suffix_q_2d[idx_s + 1], sweep_boxes[idx_s][0][2])
+            new_unk_2d: list[tuple[int, int, int, int]] = []
+            ambig_from_2d: set[CNVLocusKey] = set()
+            cur_b0 = m_w
+            cur_q0 = n_w
+            end_b = end_q = 0
+            blk_cnvs_2d: list[CNVLocusKey] = []
+            blk_unk = False
+            for idx_s, ((i1_b, i2_b, j1_b, j2_b), is_unk_b, cnv_b) in enumerate(sweep_boxes):
+                cur_b0 = min(cur_b0, i1_b)
+                cur_q0 = min(cur_q0, j1_b)
+                end_b = max(end_b, i2_b)
+                end_q = max(end_q, j2_b)
+                if is_unk_b:
+                    blk_unk = True
+                elif cnv_b is not None:
+                    blk_cnvs_2d.append(cnv_b)
+                if idx_s + 1 < len(sweep_boxes) and (
+                    end_b > sweep_boxes[idx_s + 1][0][0] or end_q > suffix_q_2d[idx_s + 1]
+                ):
+                    continue
+                if blk_unk:
+                    new_unk_2d.append((cur_b0, end_b, cur_q0, end_q))
+                    ambig_from_2d.update(blk_cnvs_2d)
+                cur_b0 = m_w
+                cur_q0 = n_w
+                end_b = end_q = 0
+                blk_cnvs_2d = []
+                blk_unk = False
+            if new_unk_2d == cur_unk_2d:
+                for ub0, ub1, uq0, uq1 in new_unk_2d:
+                    unk_ref_ranks_p2.append((r_lo_w + ub0, r_lo_w + ub1))
+                    unk_q_ranks_p2.append((uq0, uq1))
+                extra_ambig_cnvs.update(ambig_from_2d)
+                break
+            cur_unk_2d = new_unk_2d
 
     unk_ref_merged_p2 = _merge_rank_spans(unk_ref_ranks_p2)
     if not unk_ref_merged_p2:
