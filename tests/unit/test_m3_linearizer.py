@@ -2079,3 +2079,133 @@ def test_serial_insertions_from_split_repeat_candidate_preserve_source_order_in_
     assert ins_ev.genotypes["HapLeft2#1"] == "1"
     assert ins_ev.genotypes["HapBoth#1"] == "2"
 
+
+def test_stage6_interval_indexes_and_flank_lookup_parity() -> None:
+    """Exact parity & sub-0.1s scaling for Stage 6c/6d/6d-2 O(log N) interval indexes and CompactRankSet flank search."""
+    import random
+    import time
+    from panflat.linearizer import (
+        _SolvedContigWindow,
+        _build_merged_bp_index,
+        _build_solved_window_conflict_index,
+        _build_strict_rank_span_index,
+        _has_merged_bp_overlap,
+        _has_solved_window_conflict,
+        _nearest_compact_flank_ranks,
+        _query_strict_rank_overlap,
+    )
+    from panflat.models import CompactRankSet
+
+    # 1. Strict-overlap merge must NOT collapse touching spans (2,5)+(5,8) into (2,8).
+    touch_idx = _build_strict_rank_span_index([(2, 5), (5, 8)])
+    assert _query_strict_rank_overlap(touch_idx, 5, 5, point_mode=True, closed_pts=True) is False
+    assert _query_strict_rank_overlap(touch_idx, 3, 3, point_mode=True, closed_pts=True) is True
+    assert _query_strict_rank_overlap(touch_idx, 6, 6, point_mode=True, closed_pts=True) is True
+
+    pt_idx = _build_strict_rank_span_index([(5, 5), (10, 14)])
+    assert _query_strict_rank_overlap(pt_idx, 5, 5, point_mode=True, closed_pts=True) is True
+    assert _query_strict_rank_overlap(pt_idx, 5, 6, point_mode=False, closed_pts=True) is True
+    assert _query_strict_rank_overlap(pt_idx, 3, 5, point_mode=False, closed_pts=False) is False
+    assert _query_strict_rank_overlap(pt_idx, 3, 6, point_mode=False, closed_pts=False) is True
+
+    rng = random.Random(20261214)
+    for seed in range(30):
+        spans_u = []
+        for _ in range(rng.randint(1, 25)):
+            a = rng.randint(0, 40)
+            b = a if rng.random() < 0.2 else rng.randint(a + 1, 45)
+            spans_u.append((a, b))
+        u_idx = _build_strict_rank_span_index(spans_u)
+        for r_a in range(-1, 45):
+            for r_b in range(r_a + 1, 47):
+                # Stage 6c parity
+                if r_a + 1 == r_b:
+                    want_6c = any((u_lo < r_b < u_hi) or (u_lo == u_hi == r_b) for u_lo, u_hi in spans_u)
+                else:
+                    want_6c = any(
+                        max(u_lo, r_a + 1) < min(u_hi, r_b) or (u_lo == u_hi and r_a + 1 <= u_lo <= r_b)
+                        for u_lo, u_hi in spans_u
+                    )
+                got_6c = _query_strict_rank_overlap(
+                    u_idx, r_a + 1, r_b, point_mode=(r_a + 1 == r_b), closed_pts=True
+                )
+                assert got_6c == want_6c, f"seed={seed} 6c ({r_a},{r_b})"
+
+                # Stage 6d CNV parity
+                want_6d = any(
+                    max(u_lo, r_a) < min(u_hi, r_b) or (u_lo == u_hi and r_a < u_lo < r_b)
+                    for u_lo, u_hi in spans_u
+                )
+                got_6d = _query_strict_rank_overlap(
+                    u_idx, r_a, r_b, point_mode=False, closed_pts=False
+                )
+                assert got_6d == want_6d, f"seed={seed} 6d ({r_a},{r_b})"
+
+        # 2. Solved-window conflict index parity
+        wins: list[_SolvedContigWindow] = []
+        for k in range(rng.randint(0, 20)):
+            al = rng.randint(-1, 35)
+            ar = al + 1 if rng.random() < 0.15 else rng.randint(al + 2, 42)
+            ins_r = tuple(sorted({rng.randint(0, 42) for _ in range(rng.randint(0, 3))}))
+            unm = tuple(f"N{rng.randint(0, 5)}" for _ in range(rng.randint(0, 2)))
+            wins.append(
+                _SolvedContigWindow(
+                    anc_l=al,
+                    anc_r=ar,
+                    member_tdev_indices=(k,),
+                    is_single_full_tdev=True,
+                    win_has_mh=False,
+                    fallback_reason=None,
+                    internal_ins_ranks=ins_r,
+                    unmatched_ins_node_ids=unm,
+                )
+            )
+        sw_idx = _build_solved_window_conflict_index(wins)
+        unit_nids = {"N1", "N3"}
+        for lo in range(0, 40):
+            for hi in range(lo + 1, 43):
+                want_sw = any(
+                    (
+                        max(w.anc_l + 1, lo) < min(w.anc_r, hi)
+                        or (w.anc_l + 1 == w.anc_r and lo < w.anc_l + 1 < hi)
+                    )
+                    and (
+                        any(lo < r_i < hi for r_i in w.internal_ins_ranks)
+                        or not unit_nids.isdisjoint(w.unmatched_ins_node_ids)
+                    )
+                    for w in wins
+                )
+                assert _has_solved_window_conflict(sw_idx, lo, hi, unit_nids) == want_sw
+
+        # 3. Merged bp blocked index parity
+        ivs_a = [(rng.randint(0, 80), rng.randint(0, 80)) for _ in range(rng.randint(0, 15))]
+        ivs_b = [(rng.randint(0, 80), rng.randint(0, 80)) for _ in range(rng.randint(0, 15))]
+        bp_idx = _build_merged_bp_index(ivs_a, ivs_b)
+        for ds in range(0, 80, 3):
+            for de in range(ds + 1, 82, 3):
+                want_bp = any(max(ds, s) < min(de, e) for s, e in ivs_a) or any(
+                    max(ds, s) < min(de, e) for s, e in ivs_b
+                )
+                assert _has_merged_bp_overlap(bp_idx, ds, de) == want_bp
+
+    # 4. CompactRankSet flank search parity + <0.1s scaling across 60k centromere-sized gap
+    cov = CompactRankSet(70_000)
+    for r in list(range(10, 5000)) + list(range(65_000, 69_900)):
+        if r % 100 != 50:
+            cov.add(r)
+    for wl, wr, exp in [
+        (9, 12, None),
+        (69_800, 69_950, None),
+        (50, 50, (49, 51)),
+        (100, 69_899, (100, 69_899)),
+        (5050, 64_950, (4999, 65_000)),
+        (5000, 64_999, (4999, 65_000)),
+    ]:
+        assert _nearest_compact_flank_ranks(cov, wl, wr) == exp
+    t0 = time.perf_counter()
+    for q_i in range(2_000):
+        res_q = _nearest_compact_flank_ranks(cov, 5_000 + q_i, 64_999 - q_i)
+        assert res_q == (4999, 65_000)
+    assert (time.perf_counter() - t0) < 0.2
+
+

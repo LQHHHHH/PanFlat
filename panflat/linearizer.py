@@ -5940,6 +5940,228 @@ def _contig_covers_rank_interval(
     return left_ok and right_ok
 
 
+def _build_strict_rank_span_index(
+    spans: Sequence[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], list[int], list[int], set[int]] | None:
+    """Index rank spans `(lo, hi)` merging strictly overlapping non-empty intervals (`s < cur_e`) while preserving exact `lo == hi` points."""
+    if not spans:
+        return None
+    non_empty: list[tuple[int, int]] = []
+    pts_set: set[int] = set()
+    for u_lo, u_hi in spans:
+        if u_lo < u_hi:
+            non_empty.append((u_lo, u_hi))
+        elif u_lo == u_hi:
+            pts_set.add(u_lo)
+    merged_ivs: list[tuple[int, int]] = []
+    if non_empty:
+        for s, e in sorted(non_empty):
+            if merged_ivs and s < merged_ivs[-1][1]:
+                if e > merged_ivs[-1][1]:
+                    merged_ivs[-1] = (merged_ivs[-1][0], e)
+            else:
+                merged_ivs.append((s, e))
+    if not merged_ivs and not pts_set:
+        return None
+    starts = [s for s, _ in merged_ivs]
+    pts = sorted(pts_set)
+    return merged_ivs, starts, pts, pts_set
+
+
+def _query_strict_rank_overlap(
+    index: tuple[list[tuple[int, int]], list[int], list[int], set[int]] | None,
+    lo: int,
+    hi: int,
+    *,
+    point_mode: bool = False,
+    closed_pts: bool = True,
+) -> bool:
+    """Exact O(log N) query equivalent to `max(u_lo, lo) < min(u_hi, hi)` or point containment on `unknown_rank_spans`."""
+    if index is None:
+        return False
+    merged_ivs, starts, pts, pts_set = index
+    if point_mode:
+        if hi in pts_set:
+            return True
+        if starts:
+            idx = bisect.bisect_left(starts, hi) - 1
+            if idx >= 0 and merged_ivs[idx][1] > hi:
+                return True
+        return False
+    if lo >= hi:
+        return False
+    if starts:
+        idx = bisect.bisect_left(starts, hi) - 1
+        if idx >= 0 and merged_ivs[idx][1] > lo:
+            return True
+    if pts:
+        if closed_pts:
+            p_idx = bisect.bisect_left(pts, lo)
+            if p_idx < len(pts) and pts[p_idx] <= hi:
+                return True
+        else:
+            p_idx = bisect.bisect_right(pts, lo)
+            if p_idx < len(pts) and pts[p_idx] < hi:
+                return True
+    return False
+
+
+def _nearest_compact_flank_ranks(
+    cov: CompactRankSet,
+    want_l: int,
+    want_r: int,
+) -> tuple[int, int] | None:
+    """Fast flanking covered rank search over `CompactRankSet` using 64-step local check + 4096-wide NumPy chunks."""
+    if not cov or cov._min_val > want_l or cov._max_val < want_r:
+        return None
+    mask = cov._mask
+    n_m = int(mask.shape[0])
+    cur_l = min(want_l, n_m - 1)
+    found_l = -1
+    steps_l = 0
+    while cur_l >= 0 and steps_l < 64:
+        if bool(mask[cur_l]):
+            found_l = cur_l
+            break
+        cur_l -= 1
+        steps_l += 1
+    if found_l < 0:
+        end_l = cur_l + 1
+        while end_l > 0:
+            lo_c = max(0, end_l - 4096)
+            sub = mask[lo_c:end_l]
+            if bool(sub.any()):
+                found_l = lo_c + int(np.flatnonzero(sub)[-1])
+                break
+            end_l = lo_c
+        if found_l < 0:
+            return None
+
+    cur_r = max(0, want_r)
+    found_r = -1
+    steps_r = 0
+    while cur_r < n_m and steps_r < 64:
+        if bool(mask[cur_r]):
+            found_r = cur_r
+            break
+        cur_r += 1
+        steps_r += 1
+    if found_r < 0:
+        pos_r = cur_r
+        while pos_r < n_m:
+            hi_c = min(n_m, pos_r + 4096)
+            sub = mask[pos_r:hi_c]
+            if bool(sub.any()):
+                found_r = pos_r + int(np.flatnonzero(sub)[0])
+                break
+            pos_r = hi_c
+        if found_r < 0:
+            return None
+    return found_l, found_r
+
+
+def _build_solved_window_conflict_index(
+    windows: Sequence[_SolvedContigWindow],
+) -> tuple[
+    list[int],
+    list[int],
+    list[int],
+    list[tuple[int, ...]],
+    list[frozenset[str]],
+] | None:
+    """Pre-index solved windows carrying `internal_ins_ranks` or `unmatched_ins_node_ids` with prefix-max `r_hi` pruning."""
+    cands = [sw for sw in windows if sw.internal_ins_ranks or sw.unmatched_ins_node_ids]
+    if not cands:
+        return None
+    cands.sort(key=lambda sw: (sw.anc_l + 1, sw.anc_r))
+    starts: list[int] = []
+    ends: list[int] = []
+    pref_max_hi: list[int] = []
+    ins_lists: list[tuple[int, ...]] = []
+    unm_sets: list[frozenset[str]] = []
+    cur_max = -10**18
+    for sw in cands:
+        sw_lo = sw.anc_l + 1
+        sw_hi = sw.anc_r
+        if sw_hi > cur_max:
+            cur_max = sw_hi
+        starts.append(sw_lo)
+        ends.append(sw_hi)
+        pref_max_hi.append(cur_max)
+        ins_lists.append(tuple(sorted(set(sw.internal_ins_ranks))) if sw.internal_ins_ranks else ())
+        unm_sets.append(frozenset(sw.unmatched_ins_node_ids) if sw.unmatched_ins_node_ids else frozenset())
+    return starts, ends, pref_max_hi, ins_lists, unm_sets
+
+
+def _has_solved_window_conflict(
+    index: tuple[
+        list[int],
+        list[int],
+        list[int],
+        list[tuple[int, ...]],
+        list[frozenset[str]],
+    ] | None,
+    cnv_r_lo: int,
+    cnv_r_hi: int,
+    unit_nids: set[str],
+) -> bool:
+    """Return True iff any indexed solved window overlaps `(cnv_r_lo, cnv_r_hi)` with conflicting internal INS or unmatched node."""
+    if index is None or cnv_r_lo >= cnv_r_hi:
+        return False
+    starts, ends, pref_max_hi, ins_lists, unm_sets = index
+    k = bisect.bisect_left(starts, cnv_r_hi) - 1
+    while k >= 0 and pref_max_hi[k] > cnv_r_lo:
+        sw_lo = starts[k]
+        sw_hi = ends[k]
+        if (sw_lo < sw_hi and sw_hi > cnv_r_lo) or (
+            sw_lo == sw_hi and cnv_r_lo < sw_lo < cnv_r_hi
+        ):
+            ins_k = ins_lists[k]
+            if ins_k:
+                p_idx = bisect.bisect_right(ins_k, cnv_r_lo)
+                if p_idx < len(ins_k) and ins_k[p_idx] < cnv_r_hi:
+                    return True
+            unm_k = unm_sets[k]
+            if unm_k and not unit_nids.isdisjoint(unm_k):
+                return True
+        k -= 1
+    return False
+
+
+def _build_merged_bp_index(
+    ivs_a: Sequence[tuple[int, int]],
+    ivs_b: Sequence[tuple[int, int]] = (),
+) -> tuple[list[tuple[int, int]], list[int]] | None:
+    """Merge half-open intervals `(s, e)` with `s < e` into sorted disjoint intervals for O(log N) DEL blocking queries."""
+    raw = [(s, e) for s, e in ivs_a if s < e]
+    if ivs_b:
+        raw.extend((s, e) for s, e in ivs_b if s < e)
+    if not raw:
+        return None
+    raw.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in raw:
+        if merged and s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    return merged, [s for s, _ in merged]
+
+
+def _has_merged_bp_overlap(
+    index: tuple[list[tuple[int, int]], list[int]] | None,
+    d_s: int,
+    d_e: int,
+) -> bool:
+    """Return True iff `[d_s, d_e)` intersects any interval in `index`."""
+    if index is None or d_s >= d_e:
+        return False
+    merged, starts = index
+    idx = bisect.bisect_left(starts, d_e) - 1
+    return idx >= 0 and merged[idx][1] > d_s
+
+
 def _branch_steps_bp(
     branch_steps: Sequence[Step],
     graph: GFAGraph,
@@ -8365,23 +8587,25 @@ def run_chromosome_pipeline(
             pos += 1
         return False
 
+    unknown_rank_index_by_contig: dict[
+        int, tuple[list[tuple[int, int]], list[int], list[int], set[int]]
+    ] = {}
+    for c_idx_u, spans_u in unknown_rank_spans_by_contig.items():
+        u_idx = _build_strict_rank_span_index(spans_u)
+        if u_idx is not None:
+            unknown_rank_index_by_contig[c_idx_u] = u_idx
+
     def _contig_has_unknown_rank_overlap(
         c_idx_u: int,
         r_a: int,
         r_b: int,
     ) -> bool:
-        spans_u = unknown_rank_spans_by_contig.get(c_idx_u)
-        if not spans_u:
-            return False
-        if r_a + 1 == r_b:
-            return any(
-                (u_lo < r_b < u_hi) or (u_lo == u_hi == r_b)
-                for u_lo, u_hi in spans_u
-            )
-        return any(
-            max(u_lo, r_a + 1) < min(u_hi, r_b)
-            or (u_lo == u_hi and r_a + 1 <= u_lo <= r_b)
-            for u_lo, u_hi in spans_u
+        return _query_strict_rank_overlap(
+            unknown_rank_index_by_contig.get(c_idx_u),
+            r_a + 1,
+            r_b,
+            point_mode=(r_a + 1 == r_b),
+            closed_pts=True,
         )
 
     guard_unres_indices_by_pair: dict[tuple[int, int], list[int]] = (
@@ -8773,8 +8997,33 @@ def run_chromosome_pipeline(
                 )
             )
 
+    if n_stage6_pairs >= 1000:
+        log_progress(
+            f"  Calling events & genotyping: {n_stage6_pairs:,}/{n_stage6_pairs:,} "
+            f"(100.0%, {time.monotonic() - t_stage6:.1f}s)"
+        )
+
     # 6d. Unified chromosome-wide canonical tandem CNV and DEL resolution
     sorted_cov_cache: dict[int, list[int]] = {}
+    micro_ins_sorted_by_contig: dict[int, list[int]] = {
+        c_idx_m: sorted(set(ranks_m))
+        for c_idx_m, ranks_m in contig_micro_ins_ranks.items()
+        if ranks_m
+    }
+    sw_conflict_index_by_contig: dict[
+        int,
+        tuple[
+            list[int],
+            list[int],
+            list[int],
+            list[tuple[int, ...]],
+            list[frozenset[str]],
+        ],
+    ] = {}
+    for c_idx_sw_i, wins_sw_i in solved_windows_by_contig.items():
+        sw_idx_built = _build_solved_window_conflict_index(wins_sw_i)
+        if sw_idx_built is not None:
+            sw_conflict_index_by_contig[c_idx_sw_i] = sw_idx_built
 
     def _nearest_flanking_covered_ranks(
         ca_item: _ContigAnalysis,
@@ -8785,21 +9034,7 @@ def run_chromosome_pipeline(
         if want_l in cov and want_r in cov:
             return want_l, want_r
         if isinstance(cov, CompactRankSet):
-            if not cov or cov._min_val > want_l or cov._max_val < want_r:
-                return None
-            mask = cov._mask
-            n_m = int(mask.shape[0])
-            cur_l = min(want_l, n_m - 1)
-            while cur_l >= 0 and not bool(mask[cur_l]):
-                cur_l -= 1
-            if cur_l < 0:
-                return None
-            cur_r = max(0, want_r)
-            while cur_r < n_m and not bool(mask[cur_r]):
-                cur_r += 1
-            if cur_r >= n_m:
-                return None
-            return cur_l, cur_r
+            return _nearest_compact_flank_ranks(cov, want_l, want_r)
         s_cov = sorted_cov_cache.get(ca_item.contig_idx)
         if s_cov is None:
             s_cov = sorted(cov)
@@ -8812,9 +9047,25 @@ def run_chromosome_pipeline(
             return None
         return s_cov[idx_l], s_cov[idx_r]
 
-    for (cnv_r_lo, cnv_r_hi, target_u), locus in sorted(aggregated_cnv_loci.items()):
-        if not locus.has_threshold_obs:
-            continue
+    threshold_cnv_loci = [
+        (cnv_k, cnv_l)
+        for cnv_k, cnv_l in sorted(aggregated_cnv_loci.items())
+        if cnv_l.has_threshold_obs
+    ]
+    n_cnv_loci = len(threshold_cnv_loci)
+    t_stage6d_cnv = time.monotonic()
+    last_cnv_log = t_stage6d_cnv
+    for cnv_idx_d, ((cnv_r_lo, cnv_r_hi, target_u), locus) in enumerate(
+        threshold_cnv_loci, start=1
+    ):
+        if n_cnv_loci >= 500 and (cnv_idx_d & 255) == 0:
+            now_c = time.monotonic()
+            if now_c - last_cnv_log >= 10.0:
+                log_progress(
+                    f"  Genotyping CNV loci: {cnv_idx_d:,}/{n_cnv_loci:,} "
+                    f"({100.0 * cnv_idx_d / n_cnv_loci:.1f}%, {now_c - t_stage6d_cnv:.1f}s)"
+                )
+                last_cnv_log = now_c
         k_ref = locus.k_ref
         unit_bp = locus.unit_bp
         outer_a = cnv_r_lo - 1
@@ -8838,12 +9089,12 @@ def run_chromosome_pipeline(
                     else:
                         cnv_calls[hap_id].append(".")
                     continue
-                if any(
-                    max(u_lo, cnv_r_lo) < min(u_hi, cnv_r_hi)
-                    or (u_lo == u_hi and cnv_r_lo < u_lo < cnv_r_hi)
-                    for u_lo, u_hi in unknown_rank_spans_by_contig.get(
-                        ca.contig_idx, ()
-                    )
+                if _query_strict_rank_overlap(
+                    unknown_rank_index_by_contig.get(ca.contig_idx),
+                    cnv_r_lo,
+                    cnv_r_hi,
+                    point_mode=False,
+                    closed_pts=False,
                 ):
                     cnv_calls[hap_id].append(".")
                     continue
@@ -8869,32 +9120,19 @@ def run_chromosome_pipeline(
                     cnv_calls[hap_id].append(".")
                     continue
 
-                ov_conflict = any(
-                    cnv_r_lo < r_m < cnv_r_hi
-                    for r_m in contig_micro_ins_ranks.get(
-                        ca.contig_idx, ()
-                    )
-                )
+                ms_ranks = micro_ins_sorted_by_contig.get(ca.contig_idx)
+                ov_conflict = False
+                if ms_ranks:
+                    p_ms = bisect.bisect_right(ms_ranks, cnv_r_lo)
+                    if p_ms < len(ms_ranks) and ms_ranks[p_ms] < cnv_r_hi:
+                        ov_conflict = True
                 if not ov_conflict:
-                    for sw_c in solved_windows_by_contig.get(
-                        ca.contig_idx, ()
-                    ):
-                        sw_r_lo = sw_c.anc_l + 1
-                        sw_r_hi = sw_c.anc_r
-                        if max(sw_r_lo, cnv_r_lo) < min(
-                            sw_r_hi, cnv_r_hi
-                        ) or (
-                            sw_r_lo == sw_r_hi
-                            and cnv_r_lo < sw_r_lo < cnv_r_hi
-                        ):
-                            if any(
-                                cnv_r_lo < r_ins < cnv_r_hi
-                                for r_ins in sw_c.internal_ins_ranks
-                            ) or not unit_nids_here.isdisjoint(
-                                sw_c.unmatched_ins_node_ids
-                            ):
-                                ov_conflict = True
-                                break
+                    ov_conflict = _has_solved_window_conflict(
+                        sw_conflict_index_by_contig.get(ca.contig_idx),
+                        cnv_r_lo,
+                        cnv_r_hi,
+                        unit_nids_here,
+                    )
                 win_matched_set = matched_win_ranks_by_contig.get(
                     ca.contig_idx, set()
                 )
@@ -8942,11 +9180,42 @@ def run_chromosome_pipeline(
             )
         )
 
+    if n_cnv_loci >= 500:
+        log_progress(
+            f"  Genotyping CNV loci: {n_cnv_loci:,}/{n_cnv_loci:,} "
+            f"(100.0%, {time.monotonic() - t_stage6d_cnv:.1f}s)"
+        )
+
     # (6d-2) Unified chromosome-wide DEL event emission & genotyping
     # (runs after all CNV contractions from both DAG and fallback backends have been
     # recorded into `non_preserved_bp_by_contig`). This union includes losses
     # from all optimal projections; incomplete fallback marks the whole window.
-    for (d_ref_s, d_ref_e), d_loc in sorted(aggregated_del_loci.items()):
+    del_blocked_bp_index_by_contig: dict[
+        int, tuple[list[tuple[int, int]], list[int]]
+    ] = {}
+    for c_idx_b in set(non_preserved_bp_by_contig) | set(unknown_del_bp_by_contig):
+        b_idx = _build_merged_bp_index(
+            non_preserved_bp_by_contig.get(c_idx_b, ()),
+            unknown_del_bp_by_contig.get(c_idx_b, ()),
+        )
+        if b_idx is not None:
+            del_blocked_bp_index_by_contig[c_idx_b] = b_idx
+
+    sorted_del_loci = sorted(aggregated_del_loci.items())
+    n_del_loci = len(sorted_del_loci)
+    t_stage6d_del = time.monotonic()
+    last_del_log = t_stage6d_del
+    for del_idx_d, ((d_ref_s, d_ref_e), d_loc) in enumerate(
+        sorted_del_loci, start=1
+    ):
+        if n_del_loci >= 500 and (del_idx_d & 255) == 0:
+            now_d = time.monotonic()
+            if now_d - last_del_log >= 10.0:
+                log_progress(
+                    f"  Genotyping DEL loci: {del_idx_d:,}/{n_del_loci:,} "
+                    f"({100.0 * del_idx_d / n_del_loci:.1f}%, {now_d - t_stage6d_del:.1f}s)"
+                )
+                last_del_log = now_d
         d_len = d_ref_e - d_ref_s
         want_da = max(0, d_loc.anc_lo)
         want_db = min(n_ref - 1, d_loc.anc_hi)
@@ -8955,16 +9224,10 @@ def run_chromosome_pipeline(
             for ca in ca_list:
                 if ca.contig_idx in d_loc.carrier_contigs:
                     del_calls[hap_id].append("1")
-                elif any(
-                    max(d_ref_s, ns0) < min(d_ref_e, ne0)
-                    for ns0, ne0 in non_preserved_bp_by_contig.get(
-                        ca.contig_idx, ()
-                    )
-                ) or any(
-                    max(d_ref_s, us0) < min(d_ref_e, ue0)
-                    for us0, ue0 in unknown_del_bp_by_contig.get(
-                        ca.contig_idx, ()
-                    )
+                elif _has_merged_bp_overlap(
+                    del_blocked_bp_index_by_contig.get(ca.contig_idx),
+                    d_ref_s,
+                    d_ref_e,
                 ):
                     del_calls[hap_id].append(".")
                 else:
@@ -9004,6 +9267,12 @@ def run_chromosome_pipeline(
                 locus_end=d_ref_e,
                 event=del_ev,
             )
+        )
+
+    if n_del_loci >= 500:
+        log_progress(
+            f"  Genotyping DEL loci: {n_del_loci:,}/{n_del_loci:,} "
+            f"(100.0%, {time.monotonic() - t_stage6d_del:.1f}s)"
         )
 
     # 7. Group co-located/overlapping normal events into shared `region_id`s and assign `event_id`s
