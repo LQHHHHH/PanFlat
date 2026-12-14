@@ -2039,8 +2039,7 @@ def test_f17_02_t2b_edlib_97pct_with_50bp_private_block_not_merged(tmp_path: Pat
     b.add_path("Alt1#1#Chr01", ["n1+", "r1+", "n2+"])
     b.add_path("Alt2#1#Chr01", ["n1+", "r2+", "n2+"])
     inputs = b.write("f17_02_t2b")
-
-    _, bundle = run_build(inputs)
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 
@@ -2094,7 +2093,7 @@ def test_f17_04_t5b_and_t12a_mappy_large_candidate_with_private_insertion_not_me
     b.add_path("Alt2#1#Chr01", ["n1+", "r2+", "n2+"])
     inputs = b.write("f17_04_t12a")
 
-    _, bundle = run_build(inputs)
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 
@@ -2119,7 +2118,7 @@ def test_f17_05_t12b_mappy_10kb_with_300bp_substitution_block_rejected_by_window
     b.add_path("Alt2#1#Chr01", ["n1+", "r2+", "n2+"])
     inputs = b.write("f17_05_t12b")
 
-    _, bundle = run_build(inputs)
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 

@@ -313,7 +313,7 @@ def test_tier5_m1m2_04_repeat_guard_mappy_gt1kb_unaligned_ends_and_criterion3(tm
     b.add_path("H3#1#Chr01", ["r1+", "cand_S_bad+", "r2+"])
 
     inputs = b.write("mappy_ends")
-    _, bundle = run_build(inputs, extra_args=["--repeat-guard", "off"])
+    _, bundle = run_build(inputs, extra_args=["--repeat-guard", "off", "--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 
@@ -1196,7 +1196,7 @@ def test_tier5_m3m4_04_replacement_group_r0_backbone_merge_vs_synthetic_exact_de
     b.add_path("HC2#1#Chr01", ["r1+", "hubC+", "armC2+", "armC1+", "r3+"])
 
     inputs = b.write("r0_and_synth_dedup")
-    _, bundle = run_build(inputs, extra_args=["--repeat-guard", "off"])
+    _, bundle = run_build(inputs, extra_args=["--repeat-guard", "off", "--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 
@@ -1922,7 +1922,7 @@ def test_tier5_m3m4_13_qc_bucket_boundaries_50_149_150_and_union_cap(tmp_path: P
     )
 
     inputs = b.write("qc_bounds")
-    _, bundle = run_build(inputs, extra_args=["--qc"])
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off", "--qc"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 
@@ -2453,6 +2453,8 @@ def test_tier5_m7_04_qc_self_hit_masking_91pct_homologs_and_cen_ref_hits_cli(
             str(fa_pure2),
             "--backbone-prefix",
             "Ref#1#",
+            "--dedup-mode",
+            "off",
             "--qc",
             "--out-prefix",
             str(out_pure2),
@@ -2466,7 +2468,7 @@ def test_tier5_m7_04_qc_self_hit_masking_91pct_homologs_and_cen_ref_hits_cli(
 
     _, bun_cen = run_build(
         inputs,
-        extra_args=["--centromere-mode", "extract-islands", "--centromere-min-island", "500", "--qc"],
+        extra_args=["--centromere-mode", "extract-islands", "--centromere-min-island", "500", "--dedup-mode", "off", "--qc"],
     )
     assert bun_cen is not None
     assert int(bun_cen.summary_kv["qc_cen_island_ge150_bp"]) == 1000
@@ -2768,6 +2770,8 @@ def test_tier5_m7_07_centromere_duplicate_flanking_anchor_and_repeat_guard_bound
             "--repeat-guard",
             "on",
             "--dump-repeat-sequences",
+            "--dedup-mode",
+            "off",
         ],
     )
     assert bun is not None
@@ -3312,6 +3316,8 @@ def test_tier5_m7_12_r2_d5_qc_contiguous_ref_stage1_and_short_insert_chimeric_gu
             str(fa_sens),
             "--backbone-prefix",
             "Ref#1#",
+            "--dedup-mode",
+            "off",
             "--qc",
             "--out-prefix",
             str(out_sens),
@@ -3382,6 +3388,8 @@ def test_tier5_m7_12_r2_d5_qc_contiguous_ref_stage1_and_short_insert_chimeric_gu
             str(fa_spec),
             "--backbone-prefix",
             "Ref#1#",
+            "--dedup-mode",
+            "off",
             "--qc",
             "--out-prefix",
             str(out_spec),
@@ -4037,7 +4045,7 @@ def test_tier5_m7_15_p1_1_and_p1_2_gff_gene_isoform_union_and_per_allele_ins_tag
     )
 
     inputs = b.write("cli_p1_1_2")
-    _, bundle = run_build(inputs, extra_args=["--ref-gff", str(inputs.gff_path)])
+    _, bundle = run_build(inputs, extra_args=["--ref-gff", str(inputs.gff_path), "--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
     assert_gff3_liftover_integrity(

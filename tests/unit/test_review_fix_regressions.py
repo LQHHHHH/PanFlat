@@ -8,6 +8,7 @@ from pathlib import Path
 import pickle
 import shutil
 import sys
+from typing import Literal
 
 import pytest
 
@@ -50,6 +51,7 @@ def _run_pipeline_from_builder(
     backbone_prefix: str = "Ref#1#",
     max_jump: int = 1_000_000,
     max_copy: int = 2,
+    dedup_mode: Literal["off", "ref", "pan"] = "pan",
 ) -> tuple[Path, Path, object]:
     gfa_path = gb.write_gfa(tmp_path / f"{tag}.gfa")
     ref_seq = gb.spell_steps(ref_steps)
@@ -61,6 +63,7 @@ def _run_pipeline_from_builder(
         out_prefix=str(tmp_path / f"{tag}_out"),
         max_jump=max_jump,
         max_copy=max_copy,
+        dedup_mode=dedup_mode,
     )
     graph = load_and_validate_inputs(cfg)
     res = run_chromosome_pipeline(graph, cfg)
@@ -215,7 +218,7 @@ def test_rf2_ins_genotyping_missing_evidence_dot_and_ref_like_zero(
     gb.add_p_path("Alt5#1#Chr01", [(ids[k], "+") for k in ["A", "RF", "B", "RF", "Z"]])
 
     _, _, res = _run_pipeline_from_builder(
-        tmp_path, f"rf2_ins_main_{use_compact_ids}", gb, "Ref#1#Chr01", ref_s
+        tmp_path, f"rf2_ins_main_{use_compact_ids}", gb, "Ref#1#Chr01", ref_s, dedup_mode="off"
     )
     ins_evs = [ev for ev in res.sv_events if ev.event_type == "INS"]
     assert len(ins_evs) == 1
@@ -845,7 +848,9 @@ def test_rf2_wave1_case_a_monotone_coverage_and_case_b_dropped_small_ins(
     gb_a7b.add_p_path("AltDSnp#1#Chr01", [("1", "+"), ("7", "+"), ("4", "+")])
     gb_a7b.add_p_path("AltD30I#1#Chr01", [("1", "+"), ("8", "+"), ("4", "+")])
     gb_a7b.add_p_path("AltD30DFlank#1#Chr01", [("1", "+"), ("9", "+"), ("4", "+")])
-    _, _, res_a7b = _run_pipeline_from_builder(tmp_path, "w1_a7b", gb_a7b, "Ref#1#Chr01", ref_4)
+    _, _, res_a7b = _run_pipeline_from_builder(
+        tmp_path, "w1_a7b", gb_a7b, "Ref#1#Chr01", ref_4, dedup_mode="off"
+    )
     ins_a7b = [e for e in res_a7b.sv_events if e.event_type == "INS"][0]
     del_a7b = [e for e in res_a7b.sv_events if e.event_type == "DEL"][0]
     assert del_a7b.genotypes["Alt50Del1Ins#1"] == "1"
@@ -866,7 +871,9 @@ def test_rf2_wave1_case_a_monotone_coverage_and_case_b_dropped_small_ins(
     gb_d30.add_p_path("Ref#1#Chr01", ref_d30)
     gb_d30.add_p_path("Alt1#1#Chr01", [("1", "+"), ("4", "+"), ("3", "+")])
     gb_d30.add_p_path("AltD30DInt#1#Chr01", [("1", "+"), ("5", "+"), ("3", "+")])
-    _, _, res_d30 = _run_pipeline_from_builder(tmp_path, "w1_d30int", gb_d30, "Ref#1#Chr01", ref_d30)
+    _, _, res_d30 = _run_pipeline_from_builder(
+        tmp_path, "w1_d30int", gb_d30, "Ref#1#Chr01", ref_d30, dedup_mode="off"
+    )
     ins_d30 = [e for e in res_d30.sv_events if e.event_type == "INS"][0]
     assert ins_d30.genotypes["AltD30DInt#1"] == "0"
 
@@ -1291,7 +1298,7 @@ def test_rf2_wave2_case_a_synth_rep0_spans_and_ins_excess_accounting(
         )
         gb.add_p_path("AltDelN1#1#Chr01", [(id_fn(1), "+"), (id_fn(7), "+"), (id_fn(4), "+")])
         _, _, res = _run_pipeline_from_builder(
-            tmp_path, f"w2_g21_{compact}", gb, "Ref#1#Chr01", ref
+            tmp_path, f"w2_g21_{compact}", gb, "Ref#1#Chr01", ref, dedup_mode="off"
         )
         gt = [e for e in res.sv_events if e.event_type == "INS"][0].genotypes
         assert gt["AltDelN1#1"] == "."
@@ -1315,7 +1322,7 @@ def test_rf2_wave2_case_a_synth_rep0_spans_and_ins_excess_accounting(
     gb1c.add_p_path("AltDelD2_b#1#Chr01", [("1", "+"), ("6", "+"), ("4", "+")])
     gb1c.add_p_path("AltFull#1#Chr01", [("1", "+"), ("6", "+"), ("7", "+"), ("4", "+")])
     _, _, res1c = _run_pipeline_from_builder(
-        tmp_path, "w2_g21c", gb1c, "Ref#1#Chr01", ref1c
+        tmp_path, "w2_g21c", gb1c, "Ref#1#Chr01", ref1c, dedup_mode="off"
     )
     gt1c = [e for e in res1c.sv_events if e.event_type == "INS"][0].genotypes
     assert gt1c["AltDelD2_a#1"] == "."
@@ -1359,7 +1366,7 @@ def test_rf2_wave2_case_a_synth_rep0_spans_and_ins_excess_accounting(
         [("1", "+"), ("10", "+"), ("3", "+"), ("11", "+"), ("3", "+"), ("5", "+")],
     )
     _, _, res2 = _run_pipeline_from_builder(
-        tmp_path, "w2_g22_abc", gb2, "Ref#1#Chr01", ref2
+        tmp_path, "w2_g22_abc", gb2, "Ref#1#Chr01", ref2, dedup_mode="off"
     )
     gt2 = [e for e in res2.sv_events if e.event_type == "INS"][0].genotypes
     assert gt2["AltCanc80I40D#1"] == "."
@@ -1390,7 +1397,7 @@ def test_rf2_wave2_case_a_synth_rep0_spans_and_ins_excess_accounting(
         [("1", "+"), ("7", "+"), ("3", "+"), ("8", "+"), ("3", "+"), ("5", "+")],
     )
     _, _, res2d = _run_pipeline_from_builder(
-        tmp_path, "w2_g22d", gb2d, "Ref#1#Chr01", ref2d
+        tmp_path, "w2_g22d", gb2d, "Ref#1#Chr01", ref2d, dedup_mode="off"
     )
     assert [e for e in res2d.sv_events if e.event_type == "INS"][0].genotypes[
         "AltOv70Del30#1"
@@ -2017,7 +2024,7 @@ def test_rf2_wave3_centromere_split_ins_contig_idx_keying_and_fork_ipc(
         f"w3_b2_ca_{use_compact_ids}",
         gb_ca,
         ref_ca,
-        extra_args=["--centromere-bed", str(bed_ca), "--centromere-mode", "bypass"],
+        extra_args=["--centromere-bed", str(bed_ca), "--centromere-mode", "bypass", "--dedup-mode", "off"],
     )
     assert verify_build_outputs(out_ca, gfa_ca, fa_ca, centromere_bed_path=bed_ca).passed
     sv_ca = _read_tsv(Path(f"{out_ca}.sv.tsv"))
@@ -3979,7 +3986,7 @@ def test_audit_4_1_wide_multi_anchor_ins_genotyping_per_subdeviation(
         [(id_fn(1), "+"), (id_fn(2), "+"), (id_fn(3), "+"), (id_fn(4), "+"), (id_fn(11), "+"), (id_fn(6), "+")],
     )
     _, _, res2 = _run_pipeline_from_builder(
-        tmp_path, f"audit41_s2_{use_compact_ids}", gb2, "Ref#1#Chr01", ref2
+        tmp_path, f"audit41_s2_{use_compact_ids}", gb2, "Ref#1#Chr01", ref2, dedup_mode="off"
     )
     wide_ins = next(
         e for e in res2.sv_events if e.event_type == "INS" and e.anchors == "0..5"

@@ -305,7 +305,7 @@ def test_item4_short_query_clustering_parity_across_1000bp_boundary(
         b.add_path("Long#1#Chr01", ["A+", "long+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "short+", "B+"])
         in_l = b.write()
-        _, out = run_build(in_l)
+        _, out = run_build(in_l, ["--dedup-mode", "off"])
         assert len(out.sv_rows) == 1
         assert out.sv_rows[0]["n_carrier"] == 2
         assert len(out.pan_seq) == 360 + length
@@ -329,7 +329,7 @@ def test_item9_cluster_cov_default_threshold_and_validation(tmp_path: Path) -> N
     assert not check_similarity_merge(query_ov, target, min_sv_len=50, cluster_cov=0.834)
 
     # CLI default None merges; --cluster-cov 0.90 separates into 2 alleles
-    for label, extra in [("default", []), ("cov90", ["--cluster-cov", "0.90"])]:
+    for label, extra in [("default", ["--dedup-mode", "off"]), ("cov90", ["--cluster-cov", "0.90", "--dedup-mode", "off"])]:
         b = SyntheticInputBuilder(tmp_path / f"cli_{label}")
         b.add_node("A", make_complex_seq(180, seed=81))
         b.add_node("B", make_complex_seq(180, seed=82))
@@ -863,7 +863,7 @@ def test_followup_p2_near_second_copy_parity_across_1000bp(tmp_path: Path) -> No
         b.add_path("Long#1#Chr01", ["A+", "long+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "short+", "B+"])
         in_n = b.write()
-        _, out_n = run_build(in_n)
+        _, out_n = run_build(in_n, ["--dedup-mode", "off"])
         assert len(out_n.sv_rows) == 1
         assert ";" in out_n.sv_rows[0]["alleles"], f"length={length}: {out_n.sv_rows[0]}"
         _assert_verified(in_n, out_n)
@@ -1097,7 +1097,7 @@ def test_round2_p2_short_query_39_40_parity_across_1000bp(tmp_path: Path) -> Non
         b.add_path("Long#1#Chr01", ["A+", "X+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "Q+", "B+"])
         in_p = b.write()
-        _, out = run_build(in_p, ("--min-sv-len", "20"))
+        _, out = run_build(in_p, ("--min-sv-len", "20", "--dedup-mode", "off"))
         assert len(out.sv_rows) == 1
         assert ";" not in out.sv_rows[0]["alleles"], f"len={length}: {out.sv_rows[0]}"
         ev_id = out.sv_rows[0]["event_id"]
@@ -1115,7 +1115,7 @@ def test_round2_p2_short_query_39_40_parity_across_1000bp(tmp_path: Path) -> Non
         b.add_path("Long#1#Chr01", ["A+", "X+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "Q+", "B+"])
         in_p = b.write()
-        _, out = run_build(in_p, ("--min-sv-len", "20"))
+        _, out = run_build(in_p, ("--min-sv-len", "20", "--dedup-mode", "off"))
         assert len(out.sv_rows) == 1
         assert ";" in out.sv_rows[0]["alleles"], f"dup len={length}: {out.sv_rows[0]}"
         ev_id = out.sv_rows[0]["event_id"]
@@ -1156,7 +1156,7 @@ def test_round2_p2_competing_47_50_copy_beyond_65536bp(tmp_path: Path) -> None:
         b.add_path("Long#1#Chr01", ["A+", "X+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "Q+", "B+"])
         in_p = b.write()
-        _, out = run_build(in_p)
+        _, out = run_build(in_p, ["--dedup-mode", "off"])
         assert len(out.sv_rows) == 1
         assert ";2:len=" in out.sv_rows[0]["alleles"], f"len={length}: {out.sv_rows[0]}"
         ev_id = out.sv_rows[0]["event_id"]
@@ -1604,7 +1604,7 @@ def test_round3_p2_far_second_copy_internal_indel_beyond_65536bp(
         b.add_path("Long#1#Chr01", ["A+", "X+", "B+"])
         b.add_path("Short#1#Chr01", ["A+", "Q+", "B+"])
         in_p = b.write()
-        _, out = run_build(in_p)
+        _, out = run_build(in_p, ["--dedup-mode", "off"])
         assert len(out.sv_rows) == 1
         assert ";2:len=" in out.sv_rows[0]["alleles"], f"pos={pos}, len={length}: {out.sv_rows[0]}"
         ev_id = out.sv_rows[0]["event_id"]
@@ -1622,7 +1622,7 @@ def test_round3_p2_far_second_copy_internal_indel_beyond_65536bp(
     b_u.add_path("Long#1#Chr01", ["A+", "X+", "B+"])
     b_u.add_path("Short#1#Chr01", ["A+", "Q+", "B+"])
     in_u = b_u.write()
-    _, out_u = run_build(in_u)
+    _, out_u = run_build(in_u, ["--dedup-mode", "off"])
     assert len(out_u.sv_rows) == 1
     assert ";" not in out_u.sv_rows[0]["alleles"]
     assert out_u.genotypes[out_u.sv_rows[0]["event_id"]] == {

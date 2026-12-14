@@ -125,7 +125,7 @@ def test_tier5_rf02_ins_and_inv_missing_evidence_genotyping_cli(
     b_ins.add_path("Alt4#1#Chr01", ["1+", "2+", "3+"])
     inp_ins = b_ins.write("rf02_ins")
 
-    proc_ins, bun_ins = run_build(inp_ins)
+    proc_ins, bun_ins = run_build(inp_ins, extra_args=["--dedup-mode", "off"])
     assert proc_ins.returncode == 0 and bun_ins is not None
     run_verify(inp_ins.out_prefix, inp_ins.gfa_path, inp_ins.ref_fa_path, check=True)
     assert_all_global_invariants(bun_ins, inp_ins.gfa_path, inp_ins.ref_fa_path)
@@ -217,7 +217,7 @@ def test_tier5_rf03_short_multihit_kept_separate_and_small_ins_merged_cli(
     )
     inp = b.write("rf03_cli")
 
-    proc, bun = run_build(inp)
+    proc, bun = run_build(inp, extra_args=["--dedup-mode", "off"])
     assert proc.returncode == 0 and bun is not None
     run_verify(inp.out_prefix, inp.gfa_path, inp.ref_fa_path, check=True)
     assert_all_global_invariants(bun, inp.gfa_path, inp.ref_fa_path)
@@ -469,7 +469,7 @@ def test_tier5_rf06_wave1_case_a_b_affine_c1_and_spacer_n_tamper_cli(
     b_ins.add_path("Alt2x24Ins#1#Chr01", ["1+", "10+", "2+", "11+", "3+", "4+"])
     inp_ins = b_ins.write("w1_ins")
 
-    proc_ins, bun_ins = run_build(inp_ins)
+    proc_ins, bun_ins = run_build(inp_ins, extra_args=["--dedup-mode", "off"])
     assert proc_ins.returncode == 0 and bun_ins is not None
     run_verify(inp_ins.out_prefix, inp_ins.gfa_path, inp_ins.ref_fa_path, check=True)
     assert_all_global_invariants(bun_ins, inp_ins.gfa_path, inp_ins.ref_fa_path)
@@ -510,7 +510,7 @@ def test_tier5_rf06_wave1_case_a_b_affine_c1_and_spacer_n_tamper_cli(
     b_rg.add_path("Alt1#1#Chr01", ["r1+", "l1_r+", "r2+", "l2_r+", "r3+", "l3_r+", "r4+", "l4_r+", "r5+"])
     b_rg.add_path("Alt2#1#Chr01", ["r1+", "l1_s+", "r2+", "l2_s+", "r3+", "l3_s+", "r4+", "l4_s+", "r5+"])
     inp_rg = b_rg.write("w1_rg")
-    proc_rg, bun_rg = run_build(inp_rg)
+    proc_rg, bun_rg = run_build(inp_rg, extra_args=["--dedup-mode", "off"])
     assert proc_rg.returncode == 0 and bun_rg is not None
     run_verify(inp_rg.out_prefix, inp_rg.gfa_path, inp_rg.ref_fa_path, check=True)
     assert bun_rg.offsets[1]["slot_ins_len"] == 450
@@ -558,7 +558,7 @@ def test_tier5_rf07_wave2_final_polish_cli(
     b_f1.add_path("AltBsec#1#Chr01", ["1+", "6+", "7+", "4+"])
     b_f1.add_path("AltDelN1#1#Chr01", ["1+", "7+", "4+"])
     inp_f1 = b_f1.write("w2_f1")
-    p_f1, bun_f1 = run_build(inp_f1)
+    p_f1, bun_f1 = run_build(inp_f1, extra_args=["--dedup-mode", "off"])
     assert p_f1.returncode == 0 and bun_f1 is not None
     run_verify(inp_f1.out_prefix, inp_f1.gfa_path, inp_f1.ref_fa_path, check=True)
     assert_all_global_invariants(bun_f1, inp_f1.gfa_path, inp_f1.ref_fa_path)
@@ -639,7 +639,7 @@ def test_tier5_rf07_wave2_final_polish_cli(
     b_rg.add_path("Alt1#1#Chr01", ["r1+", "l1_r+", "r2+", "l2_r+", "r3+", "l3_r+", "r4+", "l4_r+", "r5+", "l5_r+", "r6+"])
     b_rg.add_path("Alt2#1#Chr01", ["r1+", "l1_s+", "r2+", "l2_s+", "r3+", "l3_s+", "r4+", "l4_s+", "r5+", "l5_s+", "r6+"])
     inp_rg = b_rg.write("w2_rg")
-    p_rg, bun_rg = run_build(inp_rg)
+    p_rg, bun_rg = run_build(inp_rg, extra_args=["--dedup-mode", "off"])
     assert p_rg.returncode == 0 and bun_rg is not None
     run_verify(inp_rg.out_prefix, inp_rg.gfa_path, inp_rg.ref_fa_path, check=True)
     assert_all_global_invariants(bun_rg, inp_rg.gfa_path, inp_rg.ref_fa_path)
@@ -840,7 +840,7 @@ def test_tier5_rf08_wave3_holistic_regression_guard_cli(tmp_path: Path) -> None:
         ["r1+", "r2+", "r3+", "r4+", "r5+", "s5_pal+", "r6+"],
     )
     inp3a = b3a.write("w3_rg_a")
-    p3a, bun3a = run_build(inp3a)
+    p3a, bun3a = run_build(inp3a, extra_args=["--dedup-mode", "off"])
     assert p3a.returncode == 0 and bun3a is not None
     run_verify(inp3a.out_prefix, inp3a.gfa_path, inp3a.ref_fa_path, check=True)
     assert_all_global_invariants(bun3a, inp3a.gfa_path, inp3a.ref_fa_path)
@@ -873,7 +873,7 @@ def test_tier5_rf08_wave3_holistic_regression_guard_cli(tmp_path: Path) -> None:
     b3b.add_path("AltDel#1#Chr01", ["a1+", "del40_a+", "a2+", "del45_b+", "a3+"])
     b3b.add_path("AltTrueIns#1#Chr01", ["a1+", "ins_a+", "a2+", "ins_b+", "a3+"])
     inp3b = b3b.write("w3_rg_b")
-    p3b, bun3b = run_build(inp3b)
+    p3b, bun3b = run_build(inp3b, extra_args=["--dedup-mode", "off"])
     assert p3b.returncode == 0 and bun3b is not None
     run_verify(inp3b.out_prefix, inp3b.gfa_path, inp3b.ref_fa_path, check=True)
     assert_all_global_invariants(bun3b, inp3b.gfa_path, inp3b.ref_fa_path)
@@ -1014,12 +1014,12 @@ def test_tier5_rf09_wave4_repeat_guard_and_extract_islands_cli(tmp_path: Path) -
     prg_t1, bun_rg_t1 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w4_rg" / "out_t1",
-        extra_args=["--threads", "1"],
+        extra_args=["--threads", "1", "--dedup-mode", "off"],
     )
     prg_t4, bun_rg_t4 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w4_rg" / "out_t4",
-        extra_args=["--threads", "4"],
+        extra_args=["--threads", "4", "--dedup-mode", "off"],
         extra_env={"PANFLAT_FORCE_FORK": "1"},
     )
     assert prg_t1.returncode == 0 and bun_rg_t1 is not None
@@ -1280,12 +1280,12 @@ def test_tier5_rf10_wave5_repeat_guard_parity_and_stage6d_cli(tmp_path: Path) ->
     prg_t1, bun_t1 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w5_rg" / "out_t1",
-        extra_args=["--threads", "1"],
+        extra_args=["--threads", "1", "--dedup-mode", "off"],
     )
     prg_t4, bun_t4 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w5_rg" / "out_t4",
-        extra_args=["--threads", "4"],
+        extra_args=["--threads", "4", "--dedup-mode", "off"],
         extra_env={"PANFLAT_FORCE_FORK": "1"},
     )
     assert prg_t1.returncode == 0 and bun_t1 is not None, f"w5_rg t1 failed: {prg_t1.stderr}"
@@ -1510,12 +1510,12 @@ def test_tier5_rf11_wave6_stage4_stage6e_and_extract_islands_cli(tmp_path: Path)
     prg_t1, bun_t1 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w6_rg" / "out_t1",
-        extra_args=["--threads", "1"],
+        extra_args=["--threads", "1", "--dedup-mode", "off"],
     )
     prg_t4, bun_t4 = run_build(
         inp_rg,
         out_prefix=tmp_path / "w6_rg" / "out_t4",
-        extra_args=["--threads", "4"],
+        extra_args=["--threads", "4", "--dedup-mode", "off"],
         extra_env={"PANFLAT_FORCE_FORK": "1"},
     )
     assert prg_t1.returncode == 0 and bun_t1 is not None, f"w6_rg t1 failed: {prg_t1.stderr}"
@@ -1651,12 +1651,12 @@ def test_tier5_rf12_audit_4_1_wide_ins_scattered_snps_and_rep0_subgroups_cli(
     p1, bun1 = run_build(
         inp,
         out_prefix=tmp_path / "audit41_cli" / "out_t1",
-        extra_args=["--threads", "1"],
+        extra_args=["--threads", "1", "--dedup-mode", "off"],
     )
     p4, bun4 = run_build(
         inp,
         out_prefix=tmp_path / "audit41_cli" / "out_t4",
-        extra_args=["--threads", "4"],
+        extra_args=["--threads", "4", "--dedup-mode", "off"],
         extra_env={"PANFLAT_FORCE_FORK": "1"},
     )
     assert p1.returncode == 0 and bun1 is not None, f"t1 failed: {p1.stderr}"

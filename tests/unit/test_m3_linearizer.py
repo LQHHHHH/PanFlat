@@ -439,7 +439,7 @@ def test_f17_edlib_and_mappy_clustering_merge_and_reject_criteria(
         "Alt2#1#Chr01", ["n1+", "ss+", "n2+", "sl+", "n3+", "sl_fail+", "n4+"]
     )
 
-    graph, cfg = _build_graph_and_config(b, "f17_cluster")
+    graph, cfg = _build_graph_and_config(b, "f17_cluster", dedup_mode="off")
     res = run_chromosome_pipeline(graph, cfg)
     _assert_result_invariants(graph, cfg, res)
 
@@ -1558,7 +1558,7 @@ def test_synthetic_vs_real_sequence_clustering_separation(tmp_path: Path) -> Non
     b.add_path("H2#1#Chr01", ["n1+", "sh+", "b2+", "t1+", "n2+"])
     b.add_path("H3#1#Chr01", ["n1+", "real_node+", "n2+"])
 
-    graph, cfg = _build_graph_and_config(b, "synth_vs_real_sep")
+    graph, cfg = _build_graph_and_config(b, "synth_vs_real_sep", dedup_mode="off")
     res = run_chromosome_pipeline(graph, cfg)
     _assert_result_invariants(graph, cfg, res)
 
@@ -1640,7 +1640,7 @@ def test_boundary_1000bp_edlib_vs_1001bp_mappy_clustering_switch(
         "Alt2#1#Chr01", ["n1+", "s1000+", "n2+", "s1001+", "n3+", "s950+", "n4+"]
     )
 
-    graph, cfg = _build_graph_and_config(b, "bound_1000_1001")
+    graph, cfg = _build_graph_and_config(b, "bound_1000_1001", dedup_mode="off")
     res = run_chromosome_pipeline(graph, cfg)
     _assert_result_invariants(graph, cfg, res)
 

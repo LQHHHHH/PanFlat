@@ -1468,3 +1468,32 @@ def test_tier5_dedup_8_poisson_swiss_cheese_whole_sv_drop_and_zero_micro_islands
     # 4. --qc >=90% redundancy strictly < 1%
     assert float(bun_t1.summary_kv["qc_redundancy_0.90_pct"]) < 1.0
 
+
+def test_cli_default_dedup_mode_is_pan(tmp_path: Path) -> None:
+    """Omitting --dedup-mode on panflat build defaults to pan and deduplicates ref/cross-group homology."""
+    b = SyntheticInputBuilder(tmp_path, chrom="Chr01", backbone_prefix="Ref#1#")
+    s1 = make_complex_seq(300, seed=5501)
+    s2 = make_complex_seq(300, seed=5502)
+    s3 = make_complex_seq(300, seed=5503)
+    ref_hom_200 = mutate_seq_snps(s1[:200], num_snps=2, seed=5504)
+    ins_dup_200 = make_complex_seq(200, seed=5505)
+    for nid, seq in [
+        ("r1", s1),
+        ("r2", s2),
+        ("r3", s3),
+        ("ih", ref_hom_200),
+        ("d1", ins_dup_200),
+        ("d2", ins_dup_200),
+    ]:
+        b.add_node(nid, seq)
+    b.set_ref_path("Ref#1#Chr01", ["r1+", "r2+", "r3+"])
+    b.add_path("H1#1#Chr01", ["r1+", "ih+", "d1+", "r2+", "r3+"])
+    b.add_path("H2#1#Chr01", ["r1+", "r2+", "d2+", "r3+"])
+    inp = b.write("cli_default_pan")
+
+    proc, bun = run_build(inp, out_prefix=tmp_path / "cli_default_pan_out")
+    assert proc.returncode == 0 and bun is not None
+    assert bun.summary_kv["dedup_mode"] == "pan"
+    assert int(bun.summary_kv["dedup_ref_masked_bp"]) + int(bun.summary_kv["dedup_pan_masked_bp"]) > 0
+    assert_all_global_invariants(bun, inp.gfa_path, inp.ref_fa_path)
+

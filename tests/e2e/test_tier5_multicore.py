@@ -426,6 +426,8 @@ def test_tier5_multicore_1a_adversarial_forced_fork_extract_islands(
         "500",
         "--dump-repeat-sequences",
         "--qc",
+        "--dedup-mode",
+        "off",
         "--max-jump",
         "500",
     ]
@@ -567,6 +569,8 @@ def test_tier5_multicore_1b_adversarial_forced_fork_bypass(
         "--centromere-mode",
         "bypass",
         "--qc",
+        "--dedup-mode",
+        "off",
         "--max-jump",
         "500",
     ]
@@ -868,6 +872,8 @@ def test_tier5_multicore_2_natural_real_threshold_no_force_fork(
         "extract-islands",
         "--centromere-min-island",
         "500",
+        "--dedup-mode",
+        "off",
         "--qc",
     ]
     out_t1 = tmp_path / "nat_t1"

@@ -1126,7 +1126,9 @@ def test_tier3_22_partial_node_slicing_ignored_in_union_find_and_cycle_folding(t
     b.add_path("Donor#1#Chr01", ["r1+", "shared_hyb+", "shared_hyb+", "r2+"])
 
     inputs = b.write("partial_uf_fold")
-    _, bundle = run_build(inputs, extra_args=["--repeat-guard", "on", "--max-copy", "1"])
+    _, bundle = run_build(
+        inputs, extra_args=["--repeat-guard", "on", "--max-copy", "1", "--dedup-mode", "off"]
+    )
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
     assert any(u["reason"] == "REPEAT_LIKE" for u in bundle.unresolved)

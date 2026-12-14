@@ -788,7 +788,7 @@ def test_qc_2stage_self_masking_detects_91pct_homolog_without_pri_ratio_suppress
     b.add_path("Hap2#1#Chr01", ["r1+", "p2+", "r2+", "r3+"])
     inputs = b.write("qc_pri_ratio")
 
-    _, bundle = run_build(inputs, extra_args=["--qc"])
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off", "--qc"])
     assert bundle is not None
     assert bundle.summary_kv["qc_long_ge150_count"] == "3"
     assert bundle.summary_kv["qc_long_ge150_bp"] == "900"
@@ -1356,6 +1356,7 @@ def test_m7_17_qc_self_hit_masking_dyadic_multi_piece_and_cen_island_ref_hits(
         centromere_min_island=500,
         centromere_mode_explicit=True,
         centromere_min_island_explicit=True,
+        dedup_mode="off",
         qc=True,
     )
     validate_build_config(cfg)
@@ -2327,6 +2328,8 @@ def test_m7_26_r2_d5_qc_stage1_contiguous_ref_and_stage2_no_cross_sep_bridging(
                 str(fa_qc),
                 "--backbone-prefix",
                 "Ref#1#",
+                "--dedup-mode",
+                "off",
                 "--qc",
                 "--out-prefix",
                 str(out_fn),
@@ -3221,7 +3224,7 @@ def test_m7_31_p1_2_multiallelic_ins_per_allele_tag_isolation(tmp_path: Path) ->
     )
 
     inputs = b.write("p1_2_allele_tags")
-    _, bundle = run_build(inputs)
+    _, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert bundle is not None
     assert_all_global_invariants(bundle, inputs.gfa_path, inputs.ref_fa_path)
 

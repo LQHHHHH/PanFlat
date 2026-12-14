@@ -226,6 +226,8 @@ def test_writers_verify_qc_and_cli_end_to_end_unit(tmp_path: Path) -> None:
             "extract-islands",
             "--centromere-min-island",
             "500",
+            "--dedup-mode",
+            "off",
             "--qc",
         ]
     )

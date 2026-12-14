@@ -1808,7 +1808,7 @@ def test_f16_boundary_shared_partial_node_slice_does_not_union_components(
     b.add_path("Alt2#1#Chr01", ["n1+", "sh_mixed+", "uniq2+", "n2+"])
     inputs = b.write("f16_partial_no_uf")
 
-    proc, bundle = run_build(inputs, extra_args=["--repeat-guard", "on"])
+    proc, bundle = run_build(inputs, extra_args=["--repeat-guard", "on", "--dedup-mode", "off"])
     assert proc.returncode == 0 and bundle is not None
     # Both residuals are 400 bp (60 bp partial slice of sh_mixed + 340 bp uniq1/uniq2)
     # Because sh_mixed is partial, they are NOT unioned into a single component -> both 400 bp residuals emitted!
@@ -1890,7 +1890,7 @@ def test_f17_boundary_criterion2_id_gc_below_vs_above_cluster_id_095(
     b.add_path("Alt2#1#Chr01", ["n1+", "sa+", "n2+", "sb+", "n3+"])
     inputs = b.write("f17_crit2_095")
 
-    proc, bundle = run_build(inputs)
+    proc, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert proc.returncode == 0 and bundle is not None
     # Locus 1 (n1..n2): not merged -> 200 + 100 + 200 = 500 bp; Locus 2 (n2..n3): merged -> 200 bp
     assert bundle.offsets[1]["slot_ins_len"] == 500
@@ -1936,7 +1936,7 @@ def test_f17_boundary_criterion3_unaligned_plus_internal_ins_49bp_merged_vs_50bp
     b.add_path("Alt2#1#Chr01", ["n1+", "s1+", "n2+", "s2+", "n3+"])
     inputs = b.write("f17_crit3_49_50")
 
-    proc, bundle = run_build(inputs)
+    proc, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert proc.returncode == 0 and bundle is not None
     # Locus 1 (49 bp internal ins in S): merged into r1 (500 bp)
     # Locus 2 (50 bp internal ins in S): NOT merged -> 500 + 100 + 499 = 1099 bp
@@ -1973,7 +1973,7 @@ def test_f17_boundary_criterion4_sliding_50bp_window_34_matches_unmerged_vs_36_m
     b.add_path("Alt2#1#Chr01", ["n1+", "sa+", "n2+", "sb+", "n3+"])
     inputs = b.write("f17_crit4_win")
 
-    proc, bundle = run_build(inputs)
+    proc, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert proc.returncode == 0 and bundle is not None
     # Locus 1 fails Criterion 4 -> 400 + 100 + 400 = 900 bp; Locus 2 passes -> 400 bp
     assert bundle.offsets[1]["slot_ins_len"] == 900
@@ -2001,7 +2001,7 @@ def test_f17_boundary_synthetic_sequence_never_similarity_clustered_with_real_se
     b.add_path("Alt3#1#Chr01", ["n1+", "real_near+", "n2+"])
     inputs = b.write("f17_synth_no_cluster")
 
-    proc, bundle = run_build(inputs)
+    proc, bundle = run_build(inputs, extra_args=["--dedup-mode", "off"])
     assert proc.returncode == 0 and bundle is not None
     # Both the synthetic component (200 + 100 + 60 = 360 bp) and real_near (200 bp) are kept: 360 + 100 + 200 = 660 bp
     assert bundle.offsets[1]["slot_ins_len"] == 660

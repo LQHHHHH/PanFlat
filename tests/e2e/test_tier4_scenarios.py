@@ -335,17 +335,44 @@ def test_tier4_e4_parameter_sweep_cluster_id_and_sec_backbone(tmp_path: Path) ->
     _, bun_85 = run_build(
         inputs,
         out_prefix=tmp_path / "cid_85",
-        extra_args=["--cluster-id", "0.85", "--cluster-win-id", "0.60", "--sec-backbone", "support"],
+        extra_args=[
+            "--cluster-id",
+            "0.85",
+            "--cluster-win-id",
+            "0.60",
+            "--sec-backbone",
+            "support",
+            "--dedup-mode",
+            "off",
+        ],
     )
     _, bun_95 = run_build(
         inputs,
         out_prefix=tmp_path / "cid_95",
-        extra_args=["--cluster-id", "0.95", "--cluster-win-id", "0.70", "--sec-backbone", "support"],
+        extra_args=[
+            "--cluster-id",
+            "0.95",
+            "--cluster-win-id",
+            "0.70",
+            "--sec-backbone",
+            "support",
+            "--dedup-mode",
+            "off",
+        ],
     )
     _, bun_99 = run_build(
         inputs,
         out_prefix=tmp_path / "cid_99",
-        extra_args=["--cluster-id", "0.99", "--cluster-win-id", "0.90", "--sec-backbone", "longest"],
+        extra_args=[
+            "--cluster-id",
+            "0.99",
+            "--cluster-win-id",
+            "0.90",
+            "--sec-backbone",
+            "longest",
+            "--dedup-mode",
+            "off",
+        ],
     )
     assert bun_85 is not None and bun_95 is not None and bun_99 is not None
     assert_all_global_invariants(bun_85, inputs.gfa_path, inputs.ref_fa_path)
