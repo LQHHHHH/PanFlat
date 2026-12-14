@@ -117,16 +117,33 @@ def _build_graph_and_config(
 
 
 def test_build_config_dedup_defaults_and_validation(tmp_path: Path) -> None:
-    """§2: `BuildConfig` defaults are `off`/0.90; `validate_build_config` enforces exact domain."""
+    """§2: `BuildConfig` & CLI defaults are `pan`/0.90; `validate_build_config` enforces exact domain."""
+    from panflat.cli import _build_parser
+
     cfg_default = BuildConfig(
         gfa=str(tmp_path / "a.gfa"),
         ref_fa=str(tmp_path / "a.fa"),
         backbone_prefix="Ref#1#",
         out_prefix=str(tmp_path / "out"),
     )
-    assert cfg_default.dedup_mode == "off"
+    assert cfg_default.dedup_mode == "pan"
     assert cfg_default.dedup_id == 0.90
     validate_build_config(cfg_default)
+    parsed_default = _build_parser().parse_args(
+        [
+            "build",
+            "--gfa",
+            "a.gfa",
+            "--ref-fa",
+            "a.fa",
+            "--backbone-prefix",
+            "Ref#1#",
+            "--out-prefix",
+            "out",
+        ]
+    )
+    assert parsed_default.dedup_mode == "pan"
+    assert parsed_default.dedup_id == 0.90
 
     for mode, did in (("off", 0.90), ("ref", 0.80), ("pan", 0.99), ("pan", 0.90)):
         cfg = BuildConfig(

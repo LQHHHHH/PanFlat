@@ -151,8 +151,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--dedup-mode",
-        default="off",
-        help="Homologous redundancy elimination mode ('off', 'ref', or 'pan', default: 'off')",
+        default="pan",
+        help="Homologous redundancy elimination mode ('off', 'ref', or 'pan', default: 'pan')",
     )
     p_build.add_argument(
         "--dedup-id",
